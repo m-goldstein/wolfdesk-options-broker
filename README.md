@@ -2,6 +2,12 @@
 
 Standalone Python 3.11+ Linux worker. Wolfdesk provides directional research, Alpaca Paper owns orders and fills, and SQLite records this worker’s decisions. The project runs from a fresh checkout with the Python standard library and system timezone database.
 
+## Project layout
+
+The `wolfdesk_broker/` package contains the application. Use `strategy.py` for Wolfdesk signals and contract selection, `trading.py` for position management, and `orders.py` for Alpaca order submission and reconciliation. The provider HTTP client lives in `api.py`. Session and quote validation live in `market.py`.
+
+The daemon and interactive monitor share the SQLite journal through `journal.py`. Their entry points live in `daemon.py` and `monitor.py`, with command dispatch in `cli.py`. Edit `strategy.toml` to adjust the strategy parameters. Run `python3 -m unittest -v` from the project root to test the trading flow and CLI.
+
 ## Research and execution
 
 The worker fetches tier-one names from the authenticated Wolfdesk screener, then reads each directional name’s `/agent/data/symbol/{symbol}` packet. The snapshot supplies the support level and the packet supplies the ranked contracts. The default level is Wolfdesk’s 20-day low, which its sentiment technicals use as support. You can select its 52-week low, 20-day SMA, or 50-day SMA instead.
@@ -27,9 +33,9 @@ Edit [strategy.toml](strategy.toml) or set `BROKER_STRATEGY_FILE` in the service
 
 `MAX_PREMIUM_USD` in the environment sets the maximum premium for a one-contract entry. The daemon’s `--interval` flag sets the polling interval (60 seconds by default). Keep the user service running for worker-managed stops.
 
-## Run the single file
+## Run the project
 
-Copy **broker.py** to a Linux host with Python 3.11+ and the system timezone database. The script contains the complete strategy, HTTP clients, runner and terminal monitor. It reads exported credentials. In this checkout use the private deployment environment, or create one from [.env.example](.env.example) on a fresh install. Set `ALPACA_API_KEY`, `ALPACA_API_SECRET`, `WOLFDESK_AGENT_COOKIE_VALUE` and `WOLFDESK_AGENT_ENDPOINT=https://www.wolfdesk.app/agent`.
+Clone the project on a Linux host with Python 3.11+ and the system timezone database. From the project root, use `python3 -m wolfdesk_broker` or the `broker.py` launcher. Both read exported credentials. In this checkout use the private deployment environment, or create one from [.env.example](.env.example) on a fresh install. Set `ALPACA_API_KEY`, `ALPACA_API_SECRET`, `WOLFDESK_AGENT_COOKIE_VALUE` and `WOLFDESK_AGENT_ENDPOINT=https://www.wolfdesk.app/agent`.
 
 ```sh
 set -a
@@ -43,7 +49,7 @@ python3 broker.py interactive
 
 `interactive` opens a read-only view of recent decisions and journaled orders. Enter refreshes orders. Type **q** followed by Enter to leave the monitor while the daemon continues. Use `interactive --snapshot` for a single display. A second terminal only needs access to the same state directory to watch activity.
 
-`config` shows effective settings, `once` runs one trade cycle while the daemon is stopped, and `status` reconciles orders with Alpaca. By default the SQLite journal lives in `state/` next to the script. Set `BROKER_STATE_DIR` to an absolute path to retain the same account journal when relocating the script. The worker serializes orders and recovers uncertain submissions using stable Alpaca client order IDs. The monitor retains the last 2,000 activity events. Order history persists separately.
+`config` shows effective settings, `once` runs one trade cycle while the daemon is stopped, and `status` reconciles orders with Alpaca. By default the SQLite journal lives in `state/` next to the script. Set `BROKER_STATE_DIR` to an absolute path to retain the same account journal when relocating the checkout. The worker serializes orders and recovers uncertain submissions using stable Alpaca client order IDs. The monitor retains the last 2,000 activity events. Order history persists separately.
 
 ## Run under systemd
 

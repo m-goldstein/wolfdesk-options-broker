@@ -1,8 +1,11 @@
 import sqlite3
 import unittest
 
-from broker import D, cycle, quotes, stamp
-from broker import retest, settings
+from decimal import Decimal as D
+from wolfdesk_broker.config import settings
+from wolfdesk_broker.market import quotes, stamp
+from wolfdesk_broker.strategy import retest
+from wolfdesk_broker.trading import cycle
 from datetime import timedelta
 
 
@@ -161,22 +164,21 @@ class BrokerTest(unittest.TestCase):
             self.assertIsNone(quotes(dict(q, **changes), now, 120))
 
 
-class StandaloneTest(unittest.TestCase):
-    def test_copied_script_and_read_only_watch(self):
+class ProjectCommandTest(unittest.TestCase):
+    def test_checkout_config_and_read_only_watch(self):
         import json
         import os
         from pathlib import Path
-        import shutil
         import subprocess
         import sys
         import tempfile
 
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp)
-            script = shutil.copy(Path(__file__).with_name("broker.py"), path)
+            script = Path(__file__).resolve().with_name("broker.py")
             env = {"PATH": os.environ["PATH"], "BROKER_STATE_DIR": str(path / "journal")}
             def invoke(*args):
-                return subprocess.check_output([sys.executable, script, *args], env=env, text=True)
+                return subprocess.check_output([sys.executable, script, *args], env=env, text=True, cwd=path)
             self.assertEqual(float(json.loads(invoke("config"))["take_profit_pct"]), 5)
             self.assertIn("Daemon offline", invoke("interactive", "--snapshot"))
             self.assertFalse((path / "journal").exists())
