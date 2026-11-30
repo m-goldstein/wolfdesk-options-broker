@@ -4,13 +4,28 @@ Standalone Python 3.11+ Linux worker. Wolfdesk provides directional research, Al
 
 ## Research and execution
 
-The worker reads the authenticated Wolfdesk agent API using the configured session cookie. It ranks the first 25 tier-one names from `GET /agent/data/screener?tier=tier1&sort=premiumBuyingScore&direction=desc&limit=25` and requests `GET /agent/data/options/{symbol}?bucket=suggested&limit=5` for directional names. These deployed routes returned structured data during integration. The model-backed top-options report returned HTTP 502 during the same check. The deterministic routes avoid report-generation jobs and preserve the exact contract. Wolfdesk’s own trading dashboard has a separate ledger. Orders from this project appear in the Alpaca paper account and this project's journal.
+The worker fetches tier-one names from the authenticated Wolfdesk screener, then reads each directional name’s `/agent/data/symbol/{symbol}` packet. The snapshot supplies the support level and the packet supplies the ranked contracts. The default level is Wolfdesk’s 20-day low, which its sentiment technicals use as support. You can select its 52-week low, 20-day SMA, or 50-day SMA instead.
 
-This paper experiment treats an aligned watchlist contract as a candidate when the screener bias, contract right and underlying agree. A watchlist entry is research, and the execution rule belongs to this broker. It skips spread structures, neutral signals and countertrend picks. It considers the current or preceding market session, 7–45 calendar days to expiration, volume of at least 10, score of at least 65, and standard contracts representing 100 shares. These are initial simulation parameters. Strategy profitability has not been evaluated.
+During regular market hours, the worker checks two consecutive completed five-minute underlying bars from `/agent/data/bars/{symbol}/5Min`. For calls, the first closes more than 0.35% above support, the second trades within 0.25% of support at its low and closes back above. For puts, the first closes below former support by the same distance, then the second tests it from below at its high and closes below. A confirmation lasts three minutes. Each underlying and confirmation bar can produce one entry attempt.
 
-The worker places one buy-to-open DAY limit at the indicative bid, up to the smaller of options buying power and `MAX_PREMIUM_USD` (default $750). Indicative quotes can differ from executable prices. It accepts a positive uncrossed market up to 20% wide, measured against midpoint. During market hours the quote must be at most two minutes old. Outside market hours it can stage a next-session bid using the prior session's closing window, including the 15 minutes following the underlying close. The Alpaca calendar handles weekends, holidays and early closes. A resting limit can expire unfilled.
+The worker bids for one standard contract subject to the $750 premium budget, available buying power and a 5% maximum entry spread. It cancels an unfilled entry after two minutes on the next cycle. It skips occupied contracts and spread structures. Aligned watchlist contracts are eligible by default. The worker holds at most one contract and permits four entry attempts per session. A filled exit starts a five-minute cooldown. With retests enabled, both bars for the next entry must start after the cooldown ends.
 
-The worker permits one new entry per session and one owned contract at a time. It skips occupied contracts. Reconciliation checks broker order IDs, filled quantities and actual positions before exits. During the session it requests a sell-to-close limit at the indicative bid at a 20% premium loss, a 30% gain, or within 30 minutes of the scheduled close. It cancels outstanding entries in that final window. An exit may remain unfilled, including overnight. The worker checks carryovers at the next open. A missing or mismatched position produces `review_position` and suspends entries. Use separate paper accounts for independently managed systems when ownership of the same contract could change concurrently.
+Exit thresholds use the actual option entry fill and the current indicative option bid. At +5% the worker submits a sell-to-close limit at the observed bid. At −10% it submits a sell-to-close market order. It also attempts a market exit in the last 30 minutes of the session and for a carryover at the next open. The worker evaluates these triggers on its timer. Stale quotes, gaps, downtime, cancellation latency and actual fills can move realized returns beyond either threshold. A missing or mismatched broker position suspends entries for review.
+
+## Configure
+
+Edit [strategy.toml](strategy.toml) or set `BROKER_STRATEGY_FILE` in the service’s `.env` to an absolute path to a TOML file containing only the settings to override. Each cycle reloads the settings. From the same environment, run `python3 broker.py config` to validate and print effective values without contacting either platform. Percentages use percentage points, so `5.0` means 5%.
+
+| Settings | Effect |
+| --- | --- |
+| `take_profit_pct`, `stop_loss_pct`, `take_profit_enabled`, `stop_loss_enabled` | Premium exit thresholds and independent switches. Changes apply to held positions at the next check. |
+| `require_retest`, `support_field`, `bar_minutes`, `approach_distance_pct`, `touch_tolerance_pct`, `signal_valid_seconds` | Entry confirmation. Turning off retests allows directional entries during the regular session. Supported bars are 5 and 15 minutes. |
+| `allow_reentry`, `max_entries_per_session`, `reentry_cooldown_minutes` | Controls subsequent trades across the account. Disabling re-entry ends new entries for the session after a filled exit. Canceled and rejected scalp entries count against the attempt limit. |
+| `entry_limit_at`, `entry_timeout_seconds`, `max_entry_spread_pct`, `quote_max_age_seconds` | Bid or ask limit price, order lifetime, liquidity and data freshness. |
+| `min_dte`, `max_dte`, `min_volume`, `min_contract_score`, `allow_watchlist` | Contract selection. |
+| `flatten_before_close_minutes` | Entry cutoff and start of session liquidation. |
+
+`MAX_PREMIUM_USD` in the environment sets the maximum premium for a one-contract entry. The systemd timer sets the polling interval. Keep the user service running for worker-managed stops.
 
 ## Run
 
@@ -28,7 +43,7 @@ python3 broker.py status
 python3 broker.py once
 ```
 
-The status command reconciles known orders. The once command can submit a real paper order. Both serialize on the local state lock. Each order intent is committed before POST. A lost response is resolved using its stable Alpaca client order ID. An unresolved submission is reported for inspection. Retain the journal across upgrades. An external cancellation or rejection ends that session’s entry attempt. Set `BROKER_STATE_DIR` to move the entire state directory and keep only one active deployment per account.
+The status command reconciles known orders. The once command can submit a real paper order. Both serialize on the local state lock. Each order intent is committed before POST. A lost response is resolved using its stable Alpaca client order ID. An unresolved submission is reported for inspection. Retain the journal across upgrades. A canceled or rejected retest order consumes its signal. Set `BROKER_STATE_DIR` to move the entire state directory and keep only one active deployment per account.
 
 ## Unattended deployment
 

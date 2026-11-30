@@ -1,0 +1,26 @@
+# Percent values are percentage points. Order limits refer to one Alpaca paper account.
+take_profit_pct = 5.0
+stop_loss_pct = 10.0
+require_retest = true
+allow_reentry = true
+max_entries_per_session = 4
+reentry_cooldown_minutes = 5
+# Wolfdesk snapshot fields: twentyDayLow, fiftyTwoWeekLow, sma20, sma50
+support_field = "twentyDayLow"
+bar_minutes = 5
+touch_tolerance_pct = 0.25
+approach_distance_pct = 0.35
+signal_valid_seconds = 180
+entry_timeout_seconds = 120
+min_contract_score = 65
+min_volume = 10
+min_dte = 7
+max_dte = 45
+max_entry_spread_pct = 5.0
+quote_max_age_seconds = 120
+flatten_before_close_minutes = 30
+allow_watchlist = true
+take_profit_enabled = true
+stop_loss_enabled = true
+# "ask" favors entry execution, "bid" posts a resting limit.
+entry_limit_at = "bid"

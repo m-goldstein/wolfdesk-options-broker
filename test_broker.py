@@ -1,8 +1,9 @@
 import sqlite3
 import unittest
-from unittest.mock import Mock
 
 from broker import D, cycle, quotes, stamp
+from strategy import retest, settings
+from datetime import timedelta
 
 
 class Paper:
@@ -11,14 +12,16 @@ class Paper:
     def __init__(self):
         self.orders = {}
         self.positions = []
-        self.open = False
+        self.open = True
+        self.now = stamp("2026-11-30T10:00:00-05:00")
+        self.bid = 5.87
 
     def paper(self, path, method="GET", payload=None):
         if path == "account":
             return dict(id="paper1", status="ACTIVE", trading_blocked=False, account_blocked=False,
                         options_trading_level=2, options_buying_power="10000")
         if path == "clock":
-            return dict(timestamp="2026-11-30T10:00:00-05:00" if self.open else "2026-11-29T23:00:00-05:00",
+            return dict(timestamp=self.now.isoformat() if self.open else "2026-11-29T23:00:00-05:00",
                         is_open=self.open, next_open="2026-11-30T09:30:00-05:00")
         if path.startswith("calendar?"):
             return [dict(date="2026-11-27", close="13:00"), dict(date="2026-11-30", close="16:00")]
@@ -31,29 +34,35 @@ class Paper:
         if method == "POST":
             cid = payload["client_order_id"]
             assert cid not in self.orders
-            self.orders[cid] = dict(payload, id=cid, status="accepted", filled_qty="0", filled_avg_price=None)
+            self.orders[cid] = dict(payload, id=cid, status="accepted", filled_qty="0", filled_avg_price=None, submitted_at=self.now.isoformat())
             return self.orders[cid]
+        if method == "DELETE":
+            self.orders[path.split("/")[-1]]["status"] = "canceled"
+            return None
         raise AssertionError(path)
 
     def research(self, path):
         asof = "2026-11-27T05:00:00Z"
         if path.startswith("data/screener?"):
             return dict(rows=[dict(symbol="XLV", optionsDirectionalBias="call", premiumBuyingScore=49, asOf=asof)])
-        return dict(symbol="XLV", asOf=asof, suggested=[dict(symbol=self.symbol, optionType="call",
+        if path.startswith("data/bars/"):
+            return dict(symbol="XLV", timeframe="5Min", bars=[
+                dict(timestamp=(self.now-timedelta(minutes=10)).isoformat(), close=102),
+                dict(timestamp=(self.now-timedelta(minutes=5)).isoformat(), low=100, high=102, close=101)])
+        return {"packet": {"symbol": "XLV", "snapshot": dict(asOf=asof, twentyDayLow=100, optionsDirectionalBias="call"),
+                "optionContracts": {"suggested": [dict(symbol=self.symbol, optionType="call",
                     expirationDate="2026-12-18", thesisFit="aligned", structure="watchlist", dailyVolume=100,
-                    score=74, rationale=["Aligned"])])
+                    score=74, rationale=["Aligned"])]}}}
 
     def quote(self, symbol):
-        if self.open:
-            return dict(bp=8, ap=8.5, t="2026-11-30T14:59:57Z")
-        return dict(bp=5.87, ap=6.8, t="2026-11-27T18:13:58Z")
+        return dict(bp=self.bid, ap=self.bid+0.05, t=self.now.isoformat())
 
     def order(self, cid):
         return self.orders.get(cid)
 
     def fill(self, side, price):
         order = next(o for o in self.orders.values() if o["side"] == side)
-        order.update(status="filled", filled_qty="1", filled_avg_price=price)
+        order.update(status="filled", filled_qty="1", filled_avg_price=price, filled_at=self.now.isoformat())
         self.positions = [dict(symbol=self.symbol, qty="1", avg_entry_price=price)] if side == "buy" else []
 
 
@@ -77,10 +86,10 @@ class BrokerTest(unittest.TestCase):
         self.api.paper = real
         self.assertEqual(cycle(self.db, self.api)["status"], "accepted")
         self.api.fill("buy", "5.87")
-        self.api.open = True
+        self.api.bid = 6.17
         self.assertEqual(cycle(self.db, self.api)["side"], "sell")
         self.api.fill("sell", "8.00")
-        self.assertIn("entry_complete", cycle(self.db, self.api))
+        self.assertIn("cooldown_until", cycle(self.db, self.api))
         self.assertEqual(len(self.api.orders), 2)
 
     def test_external_position_skipped(self):
@@ -89,8 +98,60 @@ class BrokerTest(unittest.TestCase):
         self.assertFalse(self.api.orders)
 
     def test_budget(self):
-        self.api.quote = Mock(return_value=dict(bp=8, ap=8.5, t="2026-11-27T18:13:58Z"))
+        self.api.bid = 8
         self.assertIn("no_eligible_contract", cycle(self.db, self.api))
+
+    def test_stop_boundary_and_config(self):
+        cfg = dict(settings(), stop_loss_pct=7)
+        cycle(self.db, self.api, cfg)
+        self.api.fill("buy", "5.00")
+        self.api.bid = 4.66
+        self.assertIn("holding", cycle(self.db, self.api, cfg))
+        self.api.bid = 4.65
+        sell = cycle(self.db, self.api, cfg)
+        self.assertEqual(self.api.orders[sell["client_order_id"]]["type"], "market")
+        self.assertEqual(self.api.orders[sell["client_order_id"]]["position_intent"], "sell_to_close")
+
+    def test_reentry_needs_two_new_bars_after_cooldown(self):
+        entry = cycle(self.db, self.api)
+        self.api.fill("buy", "5.00")
+        self.api.bid = 5.24
+        self.assertIn("holding", cycle(self.db, self.api))
+        self.api.bid = 5.25
+        self.assertEqual(cycle(self.db, self.api)["side"], "sell")
+        self.api.fill("sell", "5.25")
+        self.assertIn("entry_complete", cycle(self.db, self.api, dict(settings(), allow_reentry=False)))
+        self.api.now += timedelta(minutes=5)
+        self.assertIn("no_eligible_contract", cycle(self.db, self.api))
+        self.api.now += timedelta(minutes=10)
+        self.assertIn("entry_complete", cycle(self.db, self.api, dict(settings(), max_entries_per_session=1)))
+        another = cycle(self.db, self.api)
+        self.assertNotEqual(entry["client_order_id"], another["client_order_id"])
+        self.assertEqual(another["side"], "buy")
+
+    def test_timeout_cannot_replay_same_signal(self):
+        entry = cycle(self.db, self.api)
+        self.api.orders[entry["client_order_id"]]["submitted_at"] = (self.api.now-timedelta(minutes=3)).isoformat()
+        cycle(self.db, self.api)
+        self.assertIn("no_eligible_contract", cycle(self.db, self.api))
+        self.assertEqual(len(self.api.orders), 1)
+
+    def test_former_support_and_closed_bars(self):
+        now = self.api.now
+        cfg = settings()
+        bars = [dict(timestamp=(now-timedelta(minutes=10)).isoformat(),close=98),
+                dict(timestamp=(now-timedelta(minutes=5)).isoformat(), high=100, low=98, close=99),
+                dict(timestamp=now.isoformat(), high=110, low=80, close=110)]
+        self.assertTrue(retest(bars, D("100"), "put", now, cfg))
+        self.assertIsNone(retest(bars, D("100"), "call", now, cfg))
+        self.assertIsNone(retest(bars[:2], D("100"), "put", now+timedelta(minutes=4), cfg))
+        bars[1]["high"] = 102
+        self.assertIsNone(retest(bars, D("100"), "put", now, cfg))
+
+    def test_closed_market(self):
+        self.api.open = False
+        self.assertIn("market_closed", cycle(self.db, self.api))
+        self.assertFalse(self.api.orders)
 
     def test_age_and_spread(self):
         now = stamp("2026-11-30T10:00:00-05:00")

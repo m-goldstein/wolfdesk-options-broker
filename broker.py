@@ -14,6 +14,8 @@ from urllib.parse import urlencode, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 from zoneinfo import ZoneInfo
 
+from strategy import retest, settings
+
 ET = ZoneInfo("America/New_York")
 PAPER = "https://paper-api.alpaca.markets/v2/"
 DATA = "https://data.alpaca.markets/v1beta1/options/"
@@ -83,17 +85,17 @@ def session_context(api, clock):
     return now, target, close, previous_close
 
 
-def quotes(q, reference, max_age):
+def quotes(q, reference, max_age, spread_pct=20):
     if not q:
         return None
     age = (reference - stamp(q["t"])).total_seconds()
     bid, ask = D(str(q["bp"])), D(str(q["ap"]))
-    if 0 <= age <= max_age and 0 < bid <= ask and (ask-bid) / ((ask+bid)/2) <= D(".20"):
+    if -2 <= age <= max_age and 0 < bid <= ask and (ask-bid) / ((ask+bid)/2) <= D(spread_pct) / 100:
         return bid, ask
     return None
 
 
-def candidates(api, target, previous, excluded):
+def candidates(api, target, previous, excluded, now, cfg, after):
     screen = api.research("data/screener?tier=tier1&sort=premiumBuyingScore&direction=desc&limit=25")
     for row in screen["rows"]:
         root, bias = row["symbol"], row["optionsDirectionalBias"]
@@ -102,10 +104,23 @@ def candidates(api, target, previous, excluded):
         asof = stamp(row["asOf"]).date()
         if asof not in (previous.date(), target):
             continue
-        packet = api.research(f"data/options/{root}?bucket=suggested&limit=5")
-        if packet["symbol"] != root or stamp(packet["asOf"]).date() != asof:
+        packet = api.research(f"data/symbol/{root}?seriesLimit=20")["packet"]
+        snapshot = packet["snapshot"]
+        if packet["symbol"] != root or stamp(snapshot["asOf"]).date() != asof:
             continue
-        for c in packet["suggested"]:
+        signal = None
+        if cfg["require_retest"]:
+            raw = snapshot.get(cfg["support_field"])
+            if not raw or snapshot["optionsDirectionalBias"] != bias:
+                continue
+            timeframe = f"{cfg['bar_minutes']}Min"
+            data = api.research(f"data/bars/{root}/{timeframe}?start={target}&limit=500")
+            if data["symbol"] != root or data["timeframe"] != timeframe:
+                continue
+            signal = retest(data["bars"], D(str(raw)), bias, now, cfg, after)
+            if signal is None:
+                continue
+        for c in packet["optionContracts"]["suggested"]:
             symbol = c["symbol"]
             expiry = date.fromisoformat(c["expirationDate"])
             code = "C" if bias == "call" else "P"
@@ -113,9 +128,11 @@ def candidates(api, target, previous, excluded):
             if (symbol in excluded or not re.fullmatch(prefix + r"[0-9]{8}", symbol)
                     or c["optionType"] != bias or c["thesisFit"] != "aligned"
                     or c["structure"] not in ("long_" + bias, "watchlist")
-                    or not 7 <= (expiry-target).days <= 45 or c["dailyVolume"] < 10 or c["score"] < 65):
+                    or (c["structure"] == "watchlist" and not cfg["allow_watchlist"])
+                    or not cfg["min_dte"] <= (expiry-target).days <= cfg["max_dte"]
+                    or c["dailyVolume"] < cfg["min_volume"] or c["score"] < cfg["min_contract_score"]):
                 continue
-            yield symbol, {"research_date": str(asof), "bias": bias, "row_score": row["premiumBuyingScore"],
+            yield symbol, {"root": root, "retest": signal, "research_date": str(asof), "bias": bias, "row_score": row["premiumBuyingScore"],
                            "contract_score": c["score"], "structure": c["structure"], "rationale": c["rationale"]}
 
 
@@ -128,30 +145,37 @@ def init_db(db, account):
     db.execute("""CREATE TABLE IF NOT EXISTS orders(
         cid TEXT PRIMARY KEY, session TEXT, symbol TEXT, side TEXT, price TEXT,
         reason TEXT, status TEXT, filled TEXT DEFAULT '0', fill_price TEXT, broker_id TEXT)""")
+    cols = {r[1] for r in db.execute("PRAGMA table_info(orders)")}
+    for name in ("fill_time", "submitted_at"):
+        if name not in cols:
+            db.execute(f"ALTER TABLE orders ADD COLUMN {name} TEXT")
     db.commit()
 
 
 def sync(db, api, row):
     order = api.order(row["cid"])
     if order:
-        if ((order["symbol"], order["side"], D(order["qty"]), D(order["limit_price"]))
-                != (row["symbol"], row["side"], 1, D(row["price"]))):
+        if ((order["symbol"], order["side"], D(order["qty"]), D(order["limit_price"]) if order.get("limit_price") else "market")
+                != (row["symbol"], row["side"], 1, D(row["price"]) if row["price"] != "market" else "market")):
             raise ValueError("Broker order conflicts with journal")
-        db.execute("UPDATE orders SET status=?, filled=?, fill_price=?, broker_id=? WHERE cid=?",
-                   (order["status"], order["filled_qty"], order["filled_avg_price"], order["id"], row["cid"]))
+        db.execute("UPDATE orders SET status=?, filled=?, fill_price=?, broker_id=?, fill_time=COALESCE(?,fill_time) WHERE cid=?",
+                   (order["status"], order["filled_qty"], order["filled_avg_price"], order["id"], order.get("filled_at"), row["cid"]))
         db.commit()
     return order
 
 
 def submit(db, api, session, symbol, side, price, reason, cid):
-    db.execute("""INSERT OR IGNORE INTO orders(cid,session,symbol,side,price,reason,status)
-                  VALUES(?,?,?,?,?,?,'prepared')""", (cid, str(session), symbol, side, str(price), json.dumps(reason)))
+    db.execute("""INSERT OR IGNORE INTO orders(cid,session,symbol,side,price,reason,status,submitted_at)
+                  VALUES(?,?,?,?,?,?,'prepared',strftime('%Y-%m-%dT%H:%M:%SZ','now'))""", (cid, str(session), symbol, side, str(price), json.dumps(reason)))
     db.commit()
     row = db.execute("SELECT * FROM orders WHERE cid=?", (cid,)).fetchone()
     if not sync(db, api, row):
         payload = {"symbol": row["symbol"], "qty": "1", "side": row["side"], "time_in_force": "day",
                    "position_intent": "buy_to_open" if row["side"] == "buy" else "sell_to_close",
                    "client_order_id": cid, "type": "limit", "limit_price": row["price"]}
+        if row["price"] == "market":
+            payload["type"] = "market"
+            del payload["limit_price"]
         try:
             result = api.paper("orders", method="POST", payload=payload)
         except HTTPError as e:
@@ -159,23 +183,22 @@ def submit(db, api, session, symbol, side, price, reason, cid):
                 db.execute("UPDATE orders SET status='rejected' WHERE cid=?", (cid,))
                 db.commit()
             raise
-        db.execute("UPDATE orders SET broker_id=?,status=?,filled=?,fill_price=? WHERE cid=?",
-                   (result["id"], result["status"], result["filled_qty"], result["filled_avg_price"], cid))
+        db.execute("UPDATE orders SET broker_id=?,status=?,filled=?,fill_price=?,fill_time=? WHERE cid=?",
+                   (result["id"], result["status"], result["filled_qty"], result["filled_avg_price"], result.get("filled_at"), cid))
         db.commit()
     return {"client_order_id": cid, "symbol": symbol, "side": side, "limit": str(price),
             "order": dict(db.execute("SELECT broker_id,status FROM orders WHERE cid=?", (cid,)).fetchone())}
 
 
-def cycle(db, api):
+def cycle(db, api, cfg=None):
+    cfg = cfg or settings()
     account = api.paper("account")
     init_db(db, account["id"])
     clock = api.paper("clock")
     now, target, close, previous = session_context(api, clock)
     is_open = clock["is_open"]
-    cutoff = now >= close - timedelta(minutes=30)
-    for row in db.execute("SELECT * FROM orders ORDER BY rowid").fetchall():
-        if row["status"] in TERMINAL:
-            continue
+    cutoff = now >= close - timedelta(minutes=cfg["flatten_before_close_minutes"])
+    for row in db.execute("SELECT * FROM orders WHERE status NOT IN ('filled','canceled','expired','rejected') ORDER BY rowid").fetchall():
         order = sync(db, api, row)
         if order and order["status"] in TERMINAL:
             continue
@@ -185,10 +208,16 @@ def cycle(db, api):
             # The POST may have timed out before the broker received it.
             # Keep the ID reserved and reconcile again. Never replay stale terms.
             return {"submission_unconfirmed": row["cid"]}
-        cancel = cutoff and is_open and row["side"] == "buy"
-        if is_open and row["side"] == "sell" and order["status"] in ("new", "accepted"):
-            current = quotes(api.quote(row["symbol"]), now, 120)
-            cancel = bool(current and current[0] < D(row["price"]))
+        cancel = False
+        if row["side"] == "buy":
+            created = order.get("submitted_at") or row["submitted_at"]
+            reason = json.loads(row["reason"])
+            legacy = not isinstance(reason, dict) or "retest" not in reason or (cfg["require_retest"] and not reason["retest"])
+            cancel = (legacy or cutoff or not is_open or not created
+                      or (now-stamp(created)).total_seconds() >= cfg["entry_timeout_seconds"])
+        if is_open and row["side"] == "sell" and row["price"] != "market" and order["status"] in ("new", "accepted"):
+            current = quotes(api.quote(row["symbol"]), now, cfg["quote_max_age_seconds"], 200)
+            cancel = bool(cutoff or (current and current[0] < D(row["price"])))
         if cancel and order["status"] != "pending_cancel":
             api.paper("orders/" + order["id"], method="DELETE")
         return {"pending": row["cid"], "status": order["status"]}
@@ -206,31 +235,58 @@ def cycle(db, api):
             return {"review_position": symbol}
         if not is_open:
             return {"holding": symbol, "next_open": clock["next_open"]}
-        q = quotes(api.quote(symbol), now, 120)
-        if not q:
+        entry = db.execute("SELECT * FROM orders WHERE symbol=? AND side='buy' AND status='filled' ORDER BY rowid DESC LIMIT 1", (symbol,)).fetchone()
+        cost = D(entry["fill_price"])
+        q = quotes(api.quote(symbol), now, cfg["quote_max_age_seconds"], 200)
+        exit_reason = None
+        price = "market"
+        if cutoff or str(target) > entry["session"]:
+            exit_reason = "session_close"
+        elif not q:
             return {"awaiting_quote": symbol}
-        cost = D(pos["avg_entry_price"])
-        entered = db.execute("SELECT session FROM orders WHERE symbol=? AND side='buy' AND status='filled' ORDER BY rowid DESC LIMIT 1", (symbol,)).fetchone()[0]
-        if cutoff or str(target) > entered or q[0] <= cost * D(".80") or q[0] >= cost * D("1.30"):
+        elif cfg["stop_loss_enabled"] and q[0] <= cost * (1 - D(cfg["stop_loss_pct"]) / 100):
+            exit_reason = "stop_loss"
+        elif cfg["take_profit_enabled"] and q[0] >= cost * (1 + D(cfg["take_profit_pct"]) / 100):
+            exit_reason, price = "take_profit", q[0]
+        if exit_reason:
             attempt = db.execute("SELECT count(*) FROM orders WHERE session=? AND side='sell'", (str(target),)).fetchone()[0]
-            return submit(db, api, target, symbol, "sell", q[0], "session or premium exit", f"wdopt-{target}-exit-{attempt}")
+            return submit(db, api, target, symbol, "sell", price, exit_reason, f"wdopt-{target}-exit-{attempt}")
         return {"holding": symbol}
-    if cutoff or db.execute("SELECT 1 FROM orders WHERE session=? AND side='buy'", (str(target),)).fetchone():
+    if not is_open:
+        return {"market_closed": clock["next_open"]}
+    entries = db.execute("SELECT * FROM orders WHERE session=? AND side='buy' ORDER BY rowid", (str(target),)).fetchall()
+    attempts = len(entries)
+    # An unfilled legacy bid predates retests and does not consume the new strategy budget.
+    used = sum("retest" in json.loads(r["reason"]) or D(r["filled"]) > 0 for r in entries)
+    if cutoff or used >= cfg["max_entries_per_session"]:
         return {"entry_complete": str(target)}
+    last_exit = db.execute("SELECT fill_time FROM orders WHERE session=? AND side='sell' AND status='filled' ORDER BY rowid DESC LIMIT 1", (str(target),)).fetchone()
+    after = None
+    if last_exit:
+        if not cfg["allow_reentry"] or not last_exit[0]:
+            return {"entry_complete": str(target)}
+        after = stamp(last_exit[0]) + timedelta(minutes=cfg["reentry_cooldown_minutes"])
+        if now < after:
+            return {"cooldown_until": after.isoformat()}
     if account["status"] != "ACTIVE" or account["trading_blocked"] or account["account_blocked"] or int(account["options_trading_level"]) < 2:
         raise ValueError("Paper account unavailable for long options")
     budget = min(D(os.getenv("MAX_PREMIUM_USD", "750")), D(account["options_buying_power"]))
-    for symbol, reason in candidates(api, target, previous, set(positions) | busy):
+    for symbol, reason in candidates(api, target, previous, set(positions) | busy, now, cfg, after):
         latest_clock = api.paper("clock")
         latest = stamp(latest_clock["timestamp"])
-        if latest_clock["is_open"] != is_open or latest >= close - timedelta(minutes=30):
+        if latest_clock["is_open"] != is_open or latest >= close - timedelta(minutes=cfg["flatten_before_close_minutes"]):
             return {"session_changed": str(target)}
-        reference = latest if is_open else min(latest, previous + timedelta(minutes=15))
-        q = quotes(api.quote(symbol), reference, 120 if is_open else 1800)
+        signal = reason["retest"]
+        if signal:
+            if (latest-stamp(signal["bar_end"])).total_seconds() > cfg["signal_valid_seconds"]:
+                continue
+            if any(json.loads(r["reason"]).get("root") == reason["root"] and
+                   (json.loads(r["reason"]).get("retest") or {}).get("bar_end") == signal["bar_end"] for r in entries):
+                continue
+        q = quotes(api.quote(symbol), latest, cfg["quote_max_age_seconds"], cfg["max_entry_spread_pct"])
         if not q:
             continue
-        # A resting bid deliberately limits the premium paid across the overnight gap.
-        price = q[0]
+        price = q[0] if cfg["entry_limit_at"] == "bid" else q[1]
         if price * 100 > budget:
             continue
         contract = api.paper("options/contracts/" + symbol)
@@ -238,14 +294,17 @@ def cycle(db, api):
                 and D(contract["size"]) == 100 and D(contract["multiplier"]) == 100):
             continue
         reason.update(feed="indicative", bid=str(q[0]), ask=str(q[1]), session_open=is_open)
-        return submit(db, api, target, symbol, "buy", price, reason, f"wdopt-{target}-entry")
+        return submit(db, api, target, symbol, "buy", price, reason, f"wdopt-{target}-entry-{attempts}")
     return {"no_eligible_contract": str(target)}
 
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("command", choices=["once", "status"])
+    parser.add_argument("command", choices=["once", "status", "config"])
     args = parser.parse_args()
+    if args.command == "config":
+        print(json.dumps(settings(), default=str, indent=2))
+        return
     state = Path(os.getenv("BROKER_STATE_DIR", "state"))
     state.mkdir(mode=0o700, parents=True, exist_ok=True)
     with (state / "worker.lock").open("a") as lock:
