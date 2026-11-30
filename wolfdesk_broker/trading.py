@@ -8,7 +8,7 @@ from .config import settings
 from .journal import init_db
 from .market import quotes, session_context, stamp
 from .orders import TERMINAL, submit, sync
-from .strategy import candidates
+from .strategy import GAUNTLET_MAX_AGE_SECONDS, candidates
 
 
 def cycle(db, api, cfg=None):
@@ -18,7 +18,8 @@ def cycle(db, api, cfg=None):
     clock = api.paper("clock")
     now, target, close, previous = session_context(api, clock)
     is_open = clock["is_open"]
-    cutoff = now >= close - timedelta(minutes=cfg["flatten_before_close_minutes"])
+    exit_at = close - timedelta(minutes=cfg["flatten_before_close_minutes"])
+    cutoff = now >= exit_at
     for row in db.execute("SELECT * FROM orders WHERE status NOT IN ('filled','canceled','expired','rejected') ORDER BY rowid").fetchall():
         order = sync(db, api, row)
         if order and order["status"] in TERMINAL:
@@ -92,11 +93,15 @@ def cycle(db, api, cfg=None):
     if account["status"] != "ACTIVE" or account["trading_blocked"] or account["account_blocked"] or int(account["options_trading_level"]) < 2:
         raise ValueError("Paper account unavailable for long options")
     budget = min(D(os.getenv("MAX_PREMIUM_USD", "750")), D(account["options_buying_power"]))
-    for symbol, reason in candidates(api, target, previous, set(positions) | busy, now, cfg, after):
+    for symbol, reason in candidates(api, target, previous, set(positions) | busy, now, cfg, after, exit_at):
         latest_clock = api.paper("clock")
         latest = stamp(latest_clock["timestamp"])
-        if latest_clock["is_open"] != is_open or latest >= close - timedelta(minutes=cfg["flatten_before_close_minutes"]):
+        if latest_clock["is_open"] != is_open or latest >= exit_at:
             return {"session_changed": str(target)}
+        if cfg["require_gauntlet"]:
+            age = (latest - stamp(reason["gauntlet"]["asOf"])).total_seconds()
+            if not -2 <= age <= GAUNTLET_MAX_AGE_SECONDS:
+                continue
         signal = reason["retest"]
         if signal:
             if (latest-stamp(signal["bar_end"])).total_seconds() > cfg["signal_valid_seconds"]:

@@ -1,3 +1,4 @@
+import json
 import sqlite3
 import unittest
 from pathlib import Path
@@ -12,6 +13,7 @@ from wolfdesk_broker.market import quotes, stamp
 from wolfdesk_broker.strategy import retest
 from wolfdesk_broker.trading import cycle
 from datetime import timedelta
+from urllib.parse import parse_qs, urlsplit
 
 
 class Paper:
@@ -99,6 +101,62 @@ class BrokerTest(unittest.TestCase):
         self.api.fill("sell", "8.00")
         self.assertIn("cooldown_until", cycle(self.db, self.api))
         self.assertEqual(len(self.api.orders), 2)
+
+    def gauntlet_report(self):
+        return {"version": 1, "symbol": "XLV", "direction": "bullish", "setup": "trend", "scope": "all", "verdict": "pass",
+                "asOf": self.api.now.isoformat(), "exitAt": "2026-11-30T20:30:00.000Z",
+                "gates": [{"step": step, "status": "pass"} for step in ("thesis", "positioning", "surface", "events")]}
+
+    def test_gauntlet_pass_uses_session_exit_and_retains_all_entry_checks(self):
+        research = self.api.research
+        queries = []
+        def respond(path):
+            if path.startswith("analyze/gauntlet/"):
+                queries.append(urlsplit(path))
+                return {"gauntlet": self.gauntlet_report()}
+            return research(path)
+        self.api.research = respond
+        cfg = dict(settings(), require_gauntlet=True)
+        self.api.bid = 9
+        self.assertIn("no_eligible_contract", cycle(self.db, self.api, cfg))
+        self.api.bid = 5
+        self.assertEqual(cycle(self.db, self.api, cfg)["side"], "buy")
+        self.assertEqual(queries[-1].path, "analyze/gauntlet/XLV")
+        self.assertEqual(parse_qs(queries[-1].query), {"direction": ["bullish"], "setup": ["trend"], "exitAt": ["2026-11-30T15:30:00-05:00"]})
+        reason = json.loads(self.db.execute("SELECT reason FROM orders").fetchone()[0])
+        self.assertEqual(reason["gauntlet"], self.gauntlet_report())
+
+    def test_gauntlet_rejects_incomplete_stale_malformed_and_mismatched_packets(self):
+        report = self.gauntlet_report()
+        gates = report["gates"]
+        research = self.api.research
+        cases = [None, {}, dict(report, version=True), dict(report, symbol="NVDA"), dict(report, direction="bearish"),
+                 dict(report, exitAt="2026-11-30T20:31:00Z"), dict(report, asOf="2026-11-30T11:00:00"),
+                 dict(report, asOf=(self.api.now-timedelta(minutes=4)).isoformat()),
+                 dict(report, asOf=(self.api.now+timedelta(minutes=1)).isoformat()),
+                 dict(report, setup="breakout"), dict(report, scope="surface"), dict(report, verdict="reject"), dict(report, verdict="incomplete"),
+                 dict(report, gates=gates[:-1]), dict(report, gates=[gates[0]] * 4),
+                 dict(report, gates=[*gates[:-1], {"step": "events", "status": "incomplete"}])]
+        for packet in cases:
+            with self.subTest(packet=packet):
+                self.api.research = lambda path: {"gauntlet": packet} if path.startswith("analyze/gauntlet/") else research(path)
+                self.assertIn("no_eligible_contract", cycle(self.db, self.api, dict(settings(), require_gauntlet=True)))
+                self.assertFalse(self.api.orders)
+
+    def test_gauntlet_outage_blocks_entries_and_does_not_block_position_exits(self):
+        research = self.api.research
+        def offline(path):
+            if path.startswith("analyze/gauntlet/"):
+                raise TimeoutError("research unavailable")
+            return research(path)
+        self.api.research = offline
+        with self.assertRaises(TimeoutError):
+            cycle(self.db, self.api, dict(settings(), require_gauntlet=True))
+        self.assertFalse(self.api.orders)
+        self.assertEqual(cycle(self.db, self.api, dict(settings(), require_gauntlet=False))["side"], "buy")
+        self.api.fill("buy", "5.00")
+        self.api.bid = 4.00
+        self.assertEqual(cycle(self.db, self.api, dict(settings(), require_gauntlet=True))["side"], "sell")
 
     def test_external_position_skipped(self):
         self.api.positions = [dict(symbol=self.api.symbol, qty="1")]
@@ -206,7 +264,6 @@ class MarketSessionDaemonTest(unittest.TestCase):
 
 class ProjectCommandTest(unittest.TestCase):
     def test_checkout_config_and_read_only_watch(self):
-        import json
         import os
         import subprocess
         import sys

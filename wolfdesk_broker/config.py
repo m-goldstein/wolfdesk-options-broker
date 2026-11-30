@@ -10,6 +10,8 @@ DEFAULT_STRATEGY = """
 take_profit_pct = 5.0
 stop_loss_pct = 10.0
 require_retest = true
+# Enable after the Signalbot gauntlet endpoint and data are available.
+require_gauntlet = false
 allow_reentry = true
 max_entries_per_session = 4
 reentry_cooldown_minutes = 5
@@ -70,7 +72,7 @@ def settings():
         raise ValueError("Invalid Wolfdesk support field")
     if cfg["entry_limit_at"] not in ("bid", "ask"):
         raise ValueError("entry_limit_at must be bid or ask")
-    for key in ("allow_reentry", "require_retest", "allow_watchlist", "take_profit_enabled", "stop_loss_enabled"):
+    for key in ("allow_reentry", "require_retest", "require_gauntlet", "allow_watchlist", "take_profit_enabled", "stop_loss_enabled"):
         if type(cfg[key]) is not bool:
             raise ValueError(f"Invalid {key}")
     return cfg

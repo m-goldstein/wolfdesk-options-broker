@@ -2,6 +2,7 @@
 import re
 from datetime import date, datetime, time, timedelta
 from decimal import Decimal as D
+from urllib.parse import urlencode
 
 from .market import stamp
 
@@ -36,7 +37,35 @@ def retest(bars, level, bias, now, cfg, after=None):
     return None
 
 
-def candidates(api, target, previous, excluded, now, cfg, after):
+GAUNTLET_STEPS = {"thesis", "positioning", "surface", "events"}
+GAUNTLET_MAX_AGE_SECONDS = 180
+
+
+def qualified_gauntlet(api, root, bias, exit_at):
+    direction = "bullish" if bias == "call" else "bearish"
+    query = urlencode({"direction": direction, "setup": "trend", "exitAt": exit_at.isoformat()})
+    envelope = api.research(f"analyze/gauntlet/{root}?{query}")
+    report = envelope.get("gauntlet") if isinstance(envelope, dict) else None
+    if (not isinstance(report, dict) or type(report.get("version")) is not int or report["version"] != 1
+            or report.get("symbol") != root or report.get("direction") != direction
+            or report.get("setup") != "trend" or report.get("scope") != "all" or report.get("verdict") != "pass"):
+        return None
+    gates = report.get("gates")
+    if (not isinstance(gates, list) or len(gates) != len(GAUNTLET_STEPS)
+            or not all(isinstance(g, dict) and g.get("status") == "pass" and isinstance(g.get("step"), str) for g in gates)
+            or {g["step"] for g in gates} != GAUNTLET_STEPS):
+        return None
+    try:
+        report_exit = datetime.fromisoformat(report["exitAt"])
+        observed = datetime.fromisoformat(report["asOf"])
+    except (KeyError, TypeError, ValueError):
+        return None
+    if report_exit != exit_at or observed.utcoffset() is None or observed >= exit_at:
+        return None
+    return report
+
+
+def candidates(api, target, previous, excluded, now, cfg, after, exit_at):
     screen = api.research("data/screener?tier=tier1&sort=premiumBuyingScore&direction=desc&limit=25")
     for row in screen["rows"]:
         root, bias = row["symbol"], row["optionsDirectionalBias"]
@@ -61,6 +90,7 @@ def candidates(api, target, previous, excluded, now, cfg, after):
             signal = retest(data["bars"], D(str(raw)), bias, now, cfg, after)
             if signal is None:
                 continue
+        gauntlet = None
         for c in packet["optionContracts"]["suggested"]:
             symbol = c["symbol"]
             expiry = date.fromisoformat(c["expirationDate"])
@@ -73,5 +103,13 @@ def candidates(api, target, previous, excluded, now, cfg, after):
                     or not cfg["min_dte"] <= (expiry-target).days <= cfg["max_dte"]
                     or c["dailyVolume"] < cfg["min_volume"] or c["score"] < cfg["min_contract_score"]):
                 continue
-            yield symbol, {"root": root, "retest": signal, "research_date": str(asof), "bias": bias, "row_score": row["premiumBuyingScore"],
-                           "contract_score": c["score"], "structure": c["structure"], "rationale": c["rationale"]}
+            if cfg["require_gauntlet"] and gauntlet is None:
+                gauntlet = qualified_gauntlet(api, root, bias, exit_at)
+                if gauntlet is None:
+                    break
+            reason = {"root": root, "retest": signal, "research_date": str(asof), "bias": bias,
+                      "row_score": row["premiumBuyingScore"], "contract_score": c["score"],
+                      "structure": c["structure"], "rationale": c["rationale"]}
+            if gauntlet is not None:
+                reason["gauntlet"] = gauntlet
+            yield symbol, reason
