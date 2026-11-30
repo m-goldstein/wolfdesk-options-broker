@@ -1,5 +1,6 @@
 """Strategy defaults and deployment overrides."""
 import os
+import shlex
 import tomllib
 from decimal import Decimal as D
 from pathlib import Path
@@ -35,6 +36,45 @@ stop_loss_enabled = true
 # "ask" favors entry execution, "bid" posts a resting limit.
 entry_limit_at = "bid"
 """
+
+
+class ConfigurationError(ValueError):
+    """A deployment setting needs the operator's attention."""
+
+
+def load_environment(*, read_only=False):
+    """Use the checkout's .env as defaults for the process environment."""
+    path = PROJECT_ROOT / ".env"
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except FileNotFoundError:
+        return
+    except PermissionError:
+        if read_only:
+            return
+        raise ConfigurationError(f"Cannot read {path}. Check its ownership and permissions.") from None
+
+    defaults = {}
+    for number, line in enumerate(lines, 1):
+        assignment = line.strip().removeprefix("export ").lstrip()
+        name, separator, _ = assignment.partition("=")
+        if not separator or not name.isidentifier() or name in os.environ:
+            continue
+        if read_only and name not in ("BROKER_STATE_DIR", "BROKER_STRATEGY_FILE"):
+            continue
+        words = shlex.shlex(assignment, posix=True)
+        words.whitespace_split = True
+        # A hash inside a credential is literal. A separate trailing comment is allowed.
+        words.commenters = ""
+        try:
+            value = next(words).partition("=")[2]
+            words.commenters = "#"
+            if next(words, None) is not None:
+                raise ValueError
+        except ValueError:
+            raise ConfigurationError(f"Invalid assignment for {name} in {path} on line {number}.") from None
+        defaults[name] = value
+    os.environ.update(defaults)
 
 
 def settings():

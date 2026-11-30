@@ -5,6 +5,8 @@ from urllib.error import HTTPError
 from urllib.parse import urlencode, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
+from .config import ConfigurationError, PROJECT_ROOT
+
 PAPER = "https://paper-api.alpaca.markets/v2/"
 DATA = "https://data.alpaca.markets/v1beta1/options/"
 
@@ -16,6 +18,12 @@ class NoRedirect(HTTPRedirectHandler):
 
 class API:
     def __init__(self):
+        required = ("ALPACA_API_KEY", "ALPACA_API_SECRET", "WOLFDESK_AGENT_ENDPOINT", "WOLFDESK_AGENT_COOKIE_VALUE")
+        missing = [name for name in required if not os.environ.get(name)]
+        if missing:
+            raise ConfigurationError(
+                f"Set {', '.join(missing)} in {PROJECT_ROOT / '.env'} or export them before starting the broker."
+            )
         self.headers = {"APCA-API-KEY-ID": os.environ["ALPACA_API_KEY"],
                         "APCA-API-SECRET-KEY": os.environ["ALPACA_API_SECRET"]}
         self.wolf = os.environ["WOLFDESK_AGENT_ENDPOINT"].rstrip("/")

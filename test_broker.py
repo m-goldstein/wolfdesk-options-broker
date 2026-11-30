@@ -1,11 +1,15 @@
 import json
+import os
 import sqlite3
+import sys
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 from decimal import Decimal as D
+from wolfdesk_broker.api import API
+from wolfdesk_broker.cli import main, run
 from wolfdesk_broker.config import settings
 from wolfdesk_broker.daemon import daemon
 from wolfdesk_broker.journal import worker_lock
@@ -263,10 +267,69 @@ class MarketSessionDaemonTest(unittest.TestCase):
 
 
 class ProjectCommandTest(unittest.TestCase):
+    def test_daemon_reads_checkout_env_and_defaults_to_market_session(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            state = root / "broker state"
+            (root / ".env").write_text(
+                "export ALPACA_API_KEY=paper#test=value  # key for this checkout\n"
+                "ALPACA_API_SECRET=from-file\n"
+                "WOLFDESK_AGENT_COOKIE_VALUE='cookie #1'\n"
+                "WOLFDESK_AGENT_ENDPOINT=https://www.wolfdesk.app/agent\n"
+                f"BROKER_STATE_DIR='{state}'\n"
+            )
+            with (
+                patch("wolfdesk_broker.config.PROJECT_ROOT", root),
+                patch.dict(os.environ, {"ALPACA_API_SECRET": "from-shell"}, clear=True),
+                patch.object(sys, "argv", ["broker.py", "daemon", "--foreground"]),
+                patch.object(API, "paper", autospec=True, return_value={"is_open": False}) as paper,
+                patch("wolfdesk_broker.daemon.serve") as serve,
+            ):
+                main()
+                paper.assert_called_once()
+                client, endpoint = paper.call_args.args
+                self.assertEqual(endpoint, "clock")
+                self.assertEqual(client.headers, {"APCA-API-KEY-ID": "paper#test=value",
+                                                 "APCA-API-SECRET-KEY": "from-shell"})
+                self.assertEqual(client.cookie["Cookie"], "wolfdesk_agent_session=cookie #1")
+                self.assertTrue((state / "daemon.lock").exists())
+                serve.assert_not_called()
+                with patch.object(sys, "argv", ["broker.py", "daemon", "--foreground", "--no-market-session"]):
+                    main()
+                self.assertIsNone(serve.call_args.args[-1])
+
+    def test_missing_or_empty_credentials_name_the_setting(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / ".env").write_text("ALPACA_API_KEY=\nALPACA_API_SECRET=private-test-value\n")
+            with (
+                patch("wolfdesk_broker.config.PROJECT_ROOT", root),
+                patch.dict(os.environ, {"BROKER_STATE_DIR": tmp}, clear=True),
+                patch.object(sys, "argv", ["broker.py", "daemon", "--foreground"]),
+                self.assertRaises(SystemExit) as error,
+            ):
+                run()
+            self.assertIn("ALPACA_API_KEY", str(error.exception))
+            self.assertIn(".env", str(error.exception))
+            self.assertNotIn("private-test-value", str(error.exception))
+
+    def test_read_only_monitor_loads_state_path_without_credentials(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            state = root / "broker state"
+            (root / ".env").write_text(f"BROKER_STATE_DIR='{state}'\nALPACA_API_KEY='unterminated\n")
+            with (
+                patch("wolfdesk_broker.config.PROJECT_ROOT", root),
+                patch.dict(os.environ, {}, clear=True),
+                patch.object(sys, "argv", ["broker.py", "interactive", "--snapshot"]),
+                patch("wolfdesk_broker.cli.watch") as watch,
+            ):
+                main()
+                watch.assert_called_once_with(state, True)
+                self.assertNotIn("ALPACA_API_KEY", os.environ)
+
     def test_checkout_config_and_read_only_watch(self):
-        import os
         import subprocess
-        import sys
         import tempfile
 
         with tempfile.TemporaryDirectory() as tmp:

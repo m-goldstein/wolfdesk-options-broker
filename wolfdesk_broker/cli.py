@@ -9,7 +9,7 @@ from urllib.error import HTTPError
 from urllib.parse import urlsplit
 
 from .api import API
-from .config import PROJECT_ROOT, settings
+from .config import ConfigurationError, PROJECT_ROOT, load_environment, settings
 from .daemon import daemon, trading_cycle
 from .journal import init_db, open_journal, worker_lock
 from .monitor import watch
@@ -21,7 +21,8 @@ def main():
     sub = parser.add_subparsers(dest="command", required=True)
     run = sub.add_parser("daemon", help="start a single background trading worker")
     run.add_argument("--foreground", action="store_true", help="run under a service supervisor")
-    run.add_argument("--market-session", action="store_true", help="start only if the market is open and exit at this session's close")
+    run.add_argument("--market-session", action=argparse.BooleanOptionalAction, default=True,
+                     help="start only during the current market session and exit at its close (default)")
     run.add_argument("--interval", type=int, default=60, metavar="SECONDS", help="wait after each open-market cycle (default 60)")
     view = sub.add_parser("interactive", aliases=["watch"], help="watch daemon decisions and orders, read-only")
     view.add_argument("--snapshot", action="store_true", help="display once and exit")
@@ -29,6 +30,7 @@ def main():
     sub.add_parser("status", help="reconcile and print the latest 20 journaled orders")
     sub.add_parser("config", help="validate and display strategy settings")
     args = parser.parse_args()
+    load_environment(read_only=args.command in ("interactive", "watch", "config"))
     state = Path(os.getenv("BROKER_STATE_DIR", PROJECT_ROOT / "state")).resolve()
     if args.command == "config":
         print(json.dumps(settings(), default=str, indent=2))
@@ -60,6 +62,8 @@ def run():
         main()
     except HTTPError as exc:
         sys.exit(f"HTTP {exc.code} for {urlsplit(exc.url).hostname}{urlsplit(exc.url).path}")
+    except ConfigurationError as exc:
+        sys.exit(str(exc))
     except KeyError as exc:
         sys.exit(f"Missing required setting or response field {exc}")
     except KeyboardInterrupt:

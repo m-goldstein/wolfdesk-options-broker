@@ -45,19 +45,16 @@ Edit [strategy.toml](strategy.toml) or set `BROKER_STRATEGY_FILE` in the service
 
 ## Run the project
 
-Clone the project on a Linux host with Python 3.11+ and the system timezone database. From the project root, use `python3 -m wolfdesk_broker` or the `broker.py` launcher. Both read exported credentials. In this checkout use the private deployment environment, or create one from [.env.example](.env.example) on a fresh install.
+Clone the project on a Linux host with Python 3.11+ and the system timezone database. Both `python3 -m wolfdesk_broker` and the `broker.py` launcher load defaults from the private `.env` next to `broker.py`. Use one literal `KEY=value` assignment per line and quote values containing spaces. Exported environment variables take precedence. On a fresh install, create a private `.env` from [.env.example](.env.example).
 
 For Wolfdesk research, set `WOLFDESK_AGENT_ENDPOINT=https://www.wolfdesk.app/agent` and put your agent session cookie value in `WOLFDESK_AGENT_COOKIE_VALUE`. For paper trading, set `ALPACA_API_KEY` and `ALPACA_API_SECRET` to your Alpaca Paper credentials.
 
 ```sh
-set -a
-. ./.env
-set +a
 python3 broker.py daemon
 python3 broker.py interactive
 ```
 
-`daemon` prints its PID, detaches from the terminal, and runs the trading cycle every 60 seconds during regular trading hours. Set a different cadence with `daemon --interval 30`. The worker sleeps until the next open reported by the Alpaca clock when the market is closed and reconciliation permits. Recoverable provider errors are recorded and retried. To stop a detached worker, send SIGTERM to its printed PID. It finishes the current cycle and records shutdown.
+`daemon` checks the Alpaca paper clock. During an open session it prints its PID, detaches, and runs a trading cycle every 60 seconds. At the reported close it finishes any cycle in progress and exits. A launch outside market hours exits successfully. The cron schedule below starts the next session automatically. Use `daemon --interval 30` to change the polling interval. Recoverable provider errors are recorded and retried. To stop a detached worker early, send SIGTERM to its printed PID.
 
 `interactive` opens a read-only view of recent decisions and journaled orders. Enter refreshes orders. Type **q** followed by Enter to leave the monitor while the daemon continues. Use `interactive --snapshot` for a single display. A second terminal only needs access to the same state directory to watch activity.
 
@@ -74,9 +71,9 @@ On a host where cron uses `America/New_York`, add these two lines to the worker 
 
 The launcher exports the checkout’s `.env`. Starting at 9:30 a.m. Eastern, cron checks each minute for a missing worker so it can recover after a restart. The worker starts only when Alpaca reports the market open. At the reported close (normally 4:00 p.m., earlier on shortened sessions), it finishes any cycle in progress and exits. Holidays are skipped. Use one supervisor per state directory. When switching an existing deployment to cron, stop its detached daemon or disable its always-on systemd service.
 
-## Run under systemd
+## Run continuously under systemd
 
-The included user service runs the same daemon in the foreground under systemd supervision. From the checkout, create the link below if it does not already exist. Keep the private `.env` in that directory. For a migration from the older timer, disable and stop that timer before enabling the service.
+The optional user service passes `--no-market-session` to keep the process alive between sessions. When reconciliation permits, the worker sleeps until the next open reported by Alpaca. Use cron for deployments that should exit at the close. To deploy the continuous service, create the link below if it does not already exist and keep the private `.env` in that directory. For a migration from the older timer, disable and stop that timer before enabling the service.
 
 ```sh
 mkdir -p "$HOME/.local/share"
