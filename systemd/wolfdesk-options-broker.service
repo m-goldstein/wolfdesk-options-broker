@@ -1,0 +1,10 @@
+[Unit]
+Description=Reconcile Wolfdesk options trades on Alpaca paper
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/.local/share/wolfdesk-options-broker
+EnvironmentFile=%h/.local/share/wolfdesk-options-broker/.env
+ExecStart=/usr/bin/python3 broker.py once
+UMask=0077
+NoNewPrivileges=yes
