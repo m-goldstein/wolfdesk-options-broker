@@ -25,43 +25,37 @@ Edit [strategy.toml](strategy.toml) or set `BROKER_STRATEGY_FILE` in the service
 | `min_dte`, `max_dte`, `min_volume`, `min_contract_score`, `allow_watchlist` | Contract selection. |
 | `flatten_before_close_minutes` | Entry cutoff and start of session liquidation. |
 
-`MAX_PREMIUM_USD` in the environment sets the maximum premium for a one-contract entry. The systemd timer sets the polling interval. Keep the user service running for worker-managed stops.
+`MAX_PREMIUM_USD` in the environment sets the maximum premium for a one-contract entry. The daemon’s `--interval` flag sets the polling interval (60 seconds by default). Keep the user service running for worker-managed stops.
 
-## Run
+## Run the single file
 
-Keep the checkout and its SQLite journal on persistent storage. Supply an Alpaca paper key pair and Wolfdesk agent cookie in a private environment file. Both Alpaca hosts are fixed in the client. The account must support long options. The initial integration used Alpaca's indicative feed because the account had no signed OPRA agreement.
+Copy **broker.py** to a Linux host with Python 3.11+ and the system timezone database. The script contains the complete strategy, HTTP clients, runner and terminal monitor. It reads exported credentials. In this checkout use the private deployment environment, or create one from [.env.example](.env.example) on a fresh install. Set `ALPACA_API_KEY`, `ALPACA_API_SECRET`, `WOLFDESK_AGENT_COOKIE_VALUE` and `WOLFDESK_AGENT_ENDPOINT=https://www.wolfdesk.app/agent`.
 
 ```sh
-cp .env.example .env
-chmod 600 .env
-# Populate .env with the credentials for this deployment.
 set -a
 . ./.env
 set +a
-python3 -m unittest -v
-python3 broker.py status
-python3 broker.py once
+python3 broker.py daemon
+python3 broker.py interactive
 ```
 
-The status command reconciles known orders. The once command can submit a real paper order. Both serialize on the local state lock. Each order intent is committed before POST. A lost response is resolved using its stable Alpaca client order ID. An unresolved submission is reported for inspection. Retain the journal across upgrades. A canceled or rejected retest order consumes its signal. Set `BROKER_STATE_DIR` to move the entire state directory and keep only one active deployment per account.
+`daemon` prints its PID, detaches from the terminal, and runs the trading cycle every 60 seconds during regular trading hours. Set a different cadence with `daemon --interval 30`. The worker sleeps until the next open reported by the Alpaca clock when the market is closed and reconciliation permits. Recoverable provider errors are recorded and retried. To stop a detached worker, send SIGTERM to its printed PID. It finishes the current cycle and records shutdown.
 
-## Unattended deployment
+`interactive` opens a read-only view of recent decisions and journaled orders. Enter refreshes orders. Type **q** followed by Enter to leave the monitor while the daemon continues. Use `interactive --snapshot` for a single display. A second terminal only needs access to the same state directory to watch activity.
 
-From the checkout on a Linux host with a systemd user manager, run the following once. If the checkout is already at the target location, skip the symlink command.
+`config` shows effective settings, `once` runs one trade cycle while the daemon is stopped, and `status` reconciles orders with Alpaca. By default the SQLite journal lives in `state/` next to the script. Set `BROKER_STATE_DIR` to an absolute path to retain the same account journal when relocating the script. The worker serializes orders and recovers uncertain submissions using stable Alpaca client order IDs. The monitor retains the last 2,000 activity events. Order history persists separately.
+
+## Run under systemd
+
+The included user service runs the same daemon in the foreground under systemd supervision. From the checkout, create the link below if it does not already exist. Keep the private `.env` in that directory. For a migration from the older timer, disable and stop that timer before enabling the service.
 
 ```sh
 mkdir -p "$HOME/.local/share"
 ln -s "$PWD" "$HOME/.local/share/wolfdesk-options-broker"
-systemctl --user link "$PWD/systemd/wolfdesk-options-broker.service" "$PWD/systemd/wolfdesk-options-broker.timer"
-systemctl --user enable --now wolfdesk-options-broker.timer
-systemctl --user list-timers wolfdesk-options-broker.timer
-journalctl --user -u wolfdesk-options-broker.service -n 20
+systemctl --user link "$PWD/systemd/wolfdesk-options-broker.service"
+systemctl --user daemon-reload
+systemctl --user enable --now wolfdesk-options-broker.service
+python3 broker.py interactive
 ```
 
-The timer reconciles every minute while the user manager is running. A deployment that must survive logout or reboot requires a persistent user manager (systemd lingering) or a service supervisor on the target host. To pause subsequent cycles, stop the timer and wait for any active oneshot to finish. Open DAY orders remain at Alpaca and held positions require management while the timer is stopped.
-
-```sh
-systemctl --user disable --now wolfdesk-options-broker.timer
-```
-
-Only source, tests, unit files, the environment template, and this README belong in Git. Credentials and the operational journal are local deployment data.
+Use `systemctl --user disable --now wolfdesk-options-broker.service` to stop this deployment. Stopping the worker suspends monitoring and worker-managed exits. Resting orders and held positions remain at Alpaca. A persistent user manager supports unattended trading across logouts and host restarts.

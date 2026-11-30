@@ -1,10 +1,16 @@
 [Unit]
-Description=Reconcile Wolfdesk options trades on Alpaca paper
+Description=Wolfdesk options scalper on Alpaca Paper
+After=network-online.target
 
 [Service]
-Type=oneshot
+Type=simple
 WorkingDirectory=%h/.local/share/wolfdesk-options-broker
 EnvironmentFile=%h/.local/share/wolfdesk-options-broker/.env
-ExecStart=/usr/bin/python3 broker.py once
+ExecStart=/usr/bin/python3 broker.py daemon --foreground
+Restart=on-failure
+RestartSec=15
 UMask=0077
 NoNewPrivileges=yes
+
+[Install]
+WantedBy=default.target

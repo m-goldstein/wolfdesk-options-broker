@@ -1,10 +1,24 @@
-"""Wolfdesk directional research to single-contract Alpaca paper limit orders."""
+#!/usr/bin/env python3
+"""Standalone Wolfdesk / Alpaca Paper options scalper for Linux, Python 3.11+.
+
+Export ALPACA_API_KEY, ALPACA_API_SECRET, WOLFDESK_AGENT_COOKIE_VALUE and
+WOLFDESK_AGENT_ENDPOINT (e.g. https://www.wolfdesk.app/agent). Run
+broker.py daemon to trade and broker.py interactive to observe. Stop a
+detached worker with SIGTERM to its printed PID. BROKER_STATE_DIR selects
+the persistent account journal; the default is state/ beside this script.
+BROKER_STRATEGY_FILE selects an optional TOML override. See config for defaults.
+"""
 import argparse
 import fcntl
 import json
 import os
 import re
+import select
+import signal
 import sqlite3
+import threading
+import tomllib
+from contextlib import closing, contextmanager
 import sys
 from datetime import date, datetime, time, timedelta
 from decimal import Decimal
@@ -14,13 +28,112 @@ from urllib.parse import urlencode, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 from zoneinfo import ZoneInfo
 
-from strategy import retest, settings
-
 ET = ZoneInfo("America/New_York")
 PAPER = "https://paper-api.alpaca.markets/v2/"
 DATA = "https://data.alpaca.markets/v1beta1/options/"
 TERMINAL = {"filled", "canceled", "expired", "rejected"}
 D = Decimal
+
+
+DEFAULT_STRATEGY = """
+# Percent values are percentage points. Order limits refer to one Alpaca paper account.
+take_profit_pct = 5.0
+stop_loss_pct = 10.0
+require_retest = true
+allow_reentry = true
+max_entries_per_session = 4
+reentry_cooldown_minutes = 5
+# Wolfdesk snapshot fields: twentyDayLow, fiftyTwoWeekLow, sma20, sma50
+support_field = "twentyDayLow"
+bar_minutes = 5
+touch_tolerance_pct = 0.25
+approach_distance_pct = 0.35
+signal_valid_seconds = 180
+entry_timeout_seconds = 120
+min_contract_score = 65
+min_volume = 10
+min_dte = 7
+max_dte = 45
+max_entry_spread_pct = 5.0
+quote_max_age_seconds = 120
+flatten_before_close_minutes = 30
+allow_watchlist = true
+take_profit_enabled = true
+stop_loss_enabled = true
+# "ask" favors entry execution, "bid" posts a resting limit.
+entry_limit_at = "bid"
+"""
+
+
+def settings():
+    cfg = tomllib.loads(DEFAULT_STRATEGY, parse_float=D)
+    paths = [Path(__file__).with_name("strategy.toml")]
+    if override := os.getenv("BROKER_STRATEGY_FILE"):
+        paths.append(Path(override))
+    for index, path in enumerate(paths):
+        if index == 0 and not path.exists():
+            continue
+        with path.open("rb") as f:
+            values = tomllib.load(f, parse_float=D)
+        if values.keys() - cfg.keys():
+            raise ValueError("Unknown strategy setting")
+        cfg.update(values)
+    ranges = {"take_profit_pct": (0, 1000), "stop_loss_pct": (0, 100),
+              "touch_tolerance_pct": (0, 20), "approach_distance_pct": (0, 30),
+              "max_entry_spread_pct": (0, 200), "max_entries_per_session": (1, 100),
+              "reentry_cooldown_minutes": (0, 390), "signal_valid_seconds": (1, 900),
+              "entry_timeout_seconds": (1, 3600), "min_contract_score": (0, 100),
+              "min_volume": (0, 1000000), "min_dte": (0, 730), "max_dte": (0, 730),
+              "quote_max_age_seconds": (1, 900), "flatten_before_close_minutes": (1, 180)}
+    for key, (lo, hi) in ranges.items():
+        v = cfg[key]
+        fractional = key.endswith("_pct")
+        if type(v) not in ((int, D) if fractional else (int,)) or not D(v).is_finite() or not lo <= v <= hi:
+            raise ValueError(f"Invalid {key}")
+    if not (0 < cfg["stop_loss_pct"] < 100 and cfg["take_profit_pct"] > 0
+            and cfg["approach_distance_pct"] > cfg["touch_tolerance_pct"]
+            and cfg["min_dte"] <= cfg["max_dte"]):
+        raise ValueError("Invalid exit, retest band or DTE settings")
+    if type(cfg["bar_minutes"]) is not int or cfg["bar_minutes"] not in (5, 15):
+        raise ValueError("bar_minutes must be 5 or 15")
+    if cfg["support_field"] not in ("twentyDayLow", "fiftyTwoWeekLow", "sma20", "sma50"):
+        raise ValueError("Invalid Wolfdesk support field")
+    if cfg["entry_limit_at"] not in ("bid", "ask"):
+        raise ValueError("entry_limit_at must be bid or ask")
+    for key in ("allow_reentry", "require_retest", "allow_watchlist", "take_profit_enabled", "stop_loss_enabled"):
+        if type(cfg[key]) is not bool:
+            raise ValueError(f"Invalid {key}")
+    return cfg
+
+
+def retest(bars, level, bias, now, cfg, after=None):
+    duration = timedelta(minutes=cfg["bar_minutes"])
+    start = datetime.combine(now.date(), time(9, 30), now.tzinfo)
+    candles = {}
+    for bar in bars:
+        t = datetime.fromisoformat(bar["timestamp"].replace("Z", "+00:00"))
+        if start <= t and t + duration <= now:
+            candles[t] = bar
+    if len(candles) < 2 or level <= 0:
+        return None
+    prev, touch = sorted(candles)[-2:]
+    end = touch + duration
+    if (touch-prev != duration or (now-end).total_seconds() > cfg["signal_valid_seconds"]
+            or (after and prev < after)):
+        return None
+    prior = D(str(candles[prev]["close"]))
+    bar = candles[touch]
+    close, low, high = (D(str(bar[k])) for k in ("close", "low", "high"))
+    band = level * D(cfg["touch_tolerance_pct"]) / 100
+    approach = level * D(cfg["approach_distance_pct"]) / 100
+    if bias == "call":
+        confirmed = prior > level + approach and abs(low-level) <= band and close > level
+    else:
+        confirmed = prior < level - approach and abs(high-level) <= band and close < level
+    if confirmed:
+        return {"bar_end": end.isoformat(), "level": str(level), "field": cfg["support_field"],
+                "close": str(close), "approach_close": str(prior)}
+    return None
 
 
 def stamp(value):
@@ -298,29 +411,186 @@ def cycle(db, api, cfg=None):
     return {"no_eligible_contract": str(target)}
 
 
+@contextmanager
+def worker_lock(state, name, nonblocking=False):
+    with (state / name).open("a+") as lock:
+        try:
+            flags = fcntl.LOCK_EX | (fcntl.LOCK_NB if nonblocking else 0)
+            fcntl.flock(lock, flags)
+        except BlockingIOError:
+            raise SystemExit("A trading worker is already running for this state directory.") from None
+        yield lock
+
+
+def record(db, payload):
+    stamp_text = datetime.now(ET).isoformat(timespec="seconds")
+    db.execute("INSERT INTO events(at,payload) VALUES(?,?)", (stamp_text, json.dumps(payload)))
+    db.execute("DELETE FROM events WHERE seq <= (SELECT MAX(seq)-2000 FROM events)")
+    db.commit()
+
+
+def open_journal(state):
+    db = sqlite3.connect(state / "journal.sqlite", timeout=10)
+    db.row_factory = sqlite3.Row
+    db.execute("""CREATE TABLE IF NOT EXISTS events(
+                  seq INTEGER PRIMARY KEY AUTOINCREMENT, at TEXT NOT NULL, payload TEXT NOT NULL)""")
+    return db
+
+
+def trading_cycle(state, api):
+    with worker_lock(state, "worker.lock"), closing(open_journal(state)) as db:
+        try:
+            result = cycle(db, api)
+        except Exception as exc:
+            # Provider response bodies can include account details.
+            detail = f"HTTP {exc.code} from {urlsplit(exc.url).hostname}" if isinstance(exc, HTTPError) else type(exc).__name__
+            if isinstance(exc, ValueError) and type(exc) is ValueError:
+                detail = str(exc)[:150]
+            record(db, {"cycle_error": detail})
+            raise
+        record(db, result)
+        return result
+
+
+def serve(state, api, interval):
+    stopped = threading.Event()
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        signal.signal(sig, lambda *_: stopped.set())
+    with closing(open_journal(state)) as db:
+        record(db, {"daemon_started": os.getpid()})
+        try:
+            while not stopped.is_set():
+                delay = interval
+                try:
+                    result = trading_cycle(state, api)
+                    opening = result.get("market_closed") or result.get("next_open")
+                    if opening:
+                        delay = max(1, (stamp(opening) - datetime.now(ET)).total_seconds())
+                except (OSError, ValueError, KeyError, sqlite3.Error, ArithmeticError):
+                    # Errors are recorded by trading_cycle. Reconcile again before any retry.
+                    pass
+                stopped.wait(delay)
+        finally:
+            record(db, {"daemon_stopped": os.getpid()})
+
+
+def daemon(state, interval, foreground):
+    api = API()
+    settings()
+    with worker_lock(state, "daemon.lock", nonblocking=True):
+        if not foreground:
+            # The child inherits the locked open file description. The lock is released
+            # by the kernel when the last owning process exits, including on a crash.
+            with closing(open_journal(state)):
+                pass
+            with open(os.devnull, "r+") as null, (state / "daemon-errors.log").open("a") as errors:
+                pid = os.fork()
+                if pid:
+                    print(f"Started paper trading daemon {pid}. Watch with broker.py interactive.")
+                    return
+                os.setsid()
+                os.dup2(null.fileno(), 0)
+                os.dup2(errors.fileno(), 1)
+                os.dup2(errors.fileno(), 2)
+        serve(state, api, interval)
+
+
+def daemon_active(state):
+    try:
+        with (state / "daemon.lock").open("r") as lock:
+            fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
+    except FileNotFoundError:
+        return False
+    except BlockingIOError:
+        return True
+    return False
+
+
+def activity(payload):
+    if "client_order_id" in payload:
+        return (f"{payload['side'].upper()} {payload['symbol']} at {payload['limit']} "
+                f"({payload['order']['status']}, {payload['client_order_id']})")
+    if "market_closed" in payload:
+        return "Market closed. Next open " + payload["market_closed"]
+    return "   ".join(f"{key.replace('_', ' ')} {value}" for key, value in payload.items())
+
+
+def watch(state, snapshot=False):
+    """Read-only observer. Works without API credentials or the trading lock."""
+    journal = state / "journal.sqlite"
+    seq = None
+    show_orders = True
+    active = None
+    print("Alpaca paper activity   |   Enter refreshes orders   |   q + Enter quits", flush=True)
+    while True:
+        running = daemon_active(state)
+        if running != active:
+            print("Daemon running" if running else "Daemon offline", flush=True)
+            active = running
+        if journal.exists():
+            with closing(sqlite3.connect(journal.resolve().as_uri() + "?mode=ro", uri=True)) as db:
+                tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+                if "events" in tables:
+                    if seq is None:
+                        seq = max(0, db.execute("SELECT COALESCE(MAX(seq),0) FROM events").fetchone()[0]-10)
+                    for seq, at, payload in db.execute("SELECT seq,at,payload FROM events WHERE seq>? ORDER BY seq", (seq,)):
+                        print(at, activity(json.loads(payload)), flush=True)
+                        show_orders = True
+                if show_orders and "orders" in tables:
+                    print("Recent orders    Contract                Side   Status      Filled  Fill price")
+                    for row in db.execute("""SELECT session,symbol,side,status,filled,COALESCE(fill_price,'-')
+                                             FROM orders ORDER BY rowid DESC LIMIT 5"""):
+                        print("{:15}  {:22}  {:5}  {:10}  {:6}  {}".format(*row))
+                    sys.stdout.flush()
+                    show_orders = False
+        if snapshot:
+            return
+        if sys.stdin.isatty():
+            if select.select([sys.stdin], [], [], 2)[0]:
+                line = sys.stdin.readline()
+                if not line or line.strip().lower() in ("q", "quit"):
+                    return
+                show_orders = True
+        else:
+            select.select([], [], [], 2)
+
+
 def main():
-    parser = argparse.ArgumentParser()
-    parser.add_argument("command", choices=["once", "status", "config"])
+    parser = argparse.ArgumentParser(description="Wolfdesk support-retest trader for Alpaca Paper (Python 3.11+, Linux).")
+    sub = parser.add_subparsers(dest="command", required=True)
+    run = sub.add_parser("daemon", help="start a single background trading worker")
+    run.add_argument("--foreground", action="store_true", help="run under a service supervisor")
+    run.add_argument("--interval", type=int, default=60, metavar="SECONDS", help="wait after each open-market cycle (default 60)")
+    view = sub.add_parser("interactive", aliases=["watch"], help="watch daemon decisions and orders, read-only")
+    view.add_argument("--snapshot", action="store_true", help="display once and exit")
+    sub.add_parser("once", help="run one trading cycle while the daemon is stopped")
+    sub.add_parser("status", help="reconcile and print the latest 20 journaled orders")
+    sub.add_parser("config", help="validate and display strategy settings")
     args = parser.parse_args()
+    state = Path(os.getenv("BROKER_STATE_DIR", str(Path(__file__).resolve().parent / "state"))).resolve()
     if args.command == "config":
         print(json.dumps(settings(), default=str, indent=2))
         return
-    state = Path(os.getenv("BROKER_STATE_DIR", "state"))
+    if args.command in ("interactive", "watch"):
+        watch(state, args.snapshot)
+        return
+    os.umask(0o077)
     state.mkdir(mode=0o700, parents=True, exist_ok=True)
-    with (state / "worker.lock").open("a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        with sqlite3.connect(state / "journal.sqlite") as db:
-            db.row_factory = sqlite3.Row
+    if args.command == "daemon":
+        if not 1 <= args.interval <= 3600:
+            parser.error("--interval must be between 1 and 3600 seconds")
+        daemon(state, args.interval, args.foreground)
+    elif args.command == "once":
+        with worker_lock(state, "daemon.lock", nonblocking=True):
+            print(json.dumps(trading_cycle(state, API())))
+    else:
+        with worker_lock(state, "worker.lock"), closing(open_journal(state)) as db:
             api = API()
-            if args.command == "once":
-                result = cycle(db, api)
-            else:
-                init_db(db, api.paper("account")["id"])
-                for row in db.execute("SELECT * FROM orders").fetchall():
-                    if row["status"] not in TERMINAL:
-                        sync(db, api, row)
-                result = [dict(row) for row in db.execute("SELECT * FROM orders ORDER BY rowid DESC LIMIT 20")]
-            print(json.dumps(result))
+            init_db(db, api.paper("account")["id"])
+            for row in db.execute("SELECT * FROM orders").fetchall():
+                if row["status"] not in TERMINAL:
+                    sync(db, api, row)
+            print(json.dumps([dict(row) for row in db.execute("SELECT * FROM orders ORDER BY rowid DESC LIMIT 20")]))
 
 
 if __name__ == "__main__":
@@ -328,3 +598,7 @@ if __name__ == "__main__":
         main()
     except HTTPError as exc:
         sys.exit(f"HTTP {exc.code} for {urlsplit(exc.url).hostname}{urlsplit(exc.url).path}")
+    except KeyError as exc:
+        sys.exit(f"Missing required setting or response field {exc}")
+    except KeyboardInterrupt:
+        pass
