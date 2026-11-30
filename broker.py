@@ -182,10 +182,6 @@ def cycle(db, api):
         if order is None:
             if row["status"] != "prepared":
                 raise ValueError("Previously acknowledged order missing at broker")
-            if row["session"] != str(target) or (cutoff and row["side"] == "buy"):
-                db.execute("UPDATE orders SET status='expired' WHERE cid=?", (row["cid"],))
-                db.commit()
-                continue
             # The POST may have timed out before the broker received it.
             # Keep the ID reserved and reconcile again. Never replay stale terms.
             return {"submission_unconfirmed": row["cid"]}
@@ -225,7 +221,11 @@ def cycle(db, api):
         raise ValueError("Paper account unavailable for long options")
     budget = min(D(os.getenv("MAX_PREMIUM_USD", "750")), D(account["options_buying_power"]))
     for symbol, reason in candidates(api, target, previous, set(positions) | busy):
-        reference = now if is_open else min(now, previous + timedelta(minutes=15))
+        latest_clock = api.paper("clock")
+        latest = stamp(latest_clock["timestamp"])
+        if latest_clock["is_open"] != is_open or latest >= close - timedelta(minutes=30):
+            return {"session_changed": str(target)}
+        reference = latest if is_open else min(latest, previous + timedelta(minutes=15))
         q = quotes(api.quote(symbol), reference, 120 if is_open else 1800)
         if not q:
             continue
