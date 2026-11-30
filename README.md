@@ -2,6 +2,12 @@
 
 Standalone Python 3.11+ Linux worker. Wolfdesk provides directional research, Alpaca Paper owns orders and fills, and SQLite records this worker’s decisions. The project runs from a fresh checkout with the Python standard library and system timezone database.
 
+## Wolfdesk platform and API access
+
+Wolfdesk is a stock and options research platform. Its screener helps traders find stocks by momentum and volatility, then compare ranked calls and puts by expiration and liquidity. Traders can review news and insider transactions alongside each stock’s technical indicators. Trading communities can also schedule research briefings for their Discord channels. See the [Wolfdesk platform guide](https://www.wolfdesk.app/documentation).
+
+To request a Wolfdesk API key for this broker, email [tradingsystemsfl@gmail.com](mailto:tradingsystemsfl@gmail.com).
+
 ## Project layout
 
 The `wolfdesk_broker/` package contains the application. Use `strategy.py` for Wolfdesk signals and contract selection, `trading.py` for position management, and `orders.py` for Alpaca order submission and reconciliation. The provider HTTP client lives in `api.py`. Session and quote validation live in `market.py`.
@@ -35,7 +41,9 @@ Edit [strategy.toml](strategy.toml) or set `BROKER_STRATEGY_FILE` in the service
 
 ## Run the project
 
-Clone the project on a Linux host with Python 3.11+ and the system timezone database. From the project root, use `python3 -m wolfdesk_broker` or the `broker.py` launcher. Both read exported credentials. In this checkout use the private deployment environment, or create one from [.env.example](.env.example) on a fresh install. Set `ALPACA_API_KEY`, `ALPACA_API_SECRET`, `WOLFDESK_AGENT_COOKIE_VALUE` and `WOLFDESK_AGENT_ENDPOINT=https://www.wolfdesk.app/agent`.
+Clone the project on a Linux host with Python 3.11+ and the system timezone database. From the project root, use `python3 -m wolfdesk_broker` or the `broker.py` launcher. Both read exported credentials. In this checkout use the private deployment environment, or create one from [.env.example](.env.example) on a fresh install.
+
+For Wolfdesk research, set `WOLFDESK_AGENT_ENDPOINT=https://www.wolfdesk.app/agent` and put your agent session cookie value in `WOLFDESK_AGENT_COOKIE_VALUE`. For paper trading, set `ALPACA_API_KEY` and `ALPACA_API_SECRET` to your Alpaca Paper credentials.
 
 ```sh
 set -a
