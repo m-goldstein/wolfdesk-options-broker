@@ -40,12 +40,14 @@ def record(db, payload):
 
 
 @contextmanager
-def worker_lock(state, name, nonblocking=False):
+def worker_lock(state, name, nonblocking=False, *, quiet_if_busy=False):
     with (state / name).open("a+") as lock:
         try:
             flags = fcntl.LOCK_EX | (fcntl.LOCK_NB if nonblocking else 0)
             fcntl.flock(lock, flags)
         except BlockingIOError:
+            if quiet_if_busy:
+                raise SystemExit(0) from None
             raise SystemExit("A trading worker is already running for this state directory.") from None
         yield lock
 

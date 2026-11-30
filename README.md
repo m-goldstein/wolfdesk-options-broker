@@ -31,7 +31,7 @@ Edit [strategy.toml](strategy.toml) or set `BROKER_STRATEGY_FILE` in the service
 | `min_dte`, `max_dte`, `min_volume`, `min_contract_score`, `allow_watchlist` | Contract selection. |
 | `flatten_before_close_minutes` | Entry cutoff and start of session liquidation. |
 
-`MAX_PREMIUM_USD` in the environment sets the maximum premium for a one-contract entry. The daemon’s `--interval` flag sets the polling interval (60 seconds by default). Keep the user service running for worker-managed stops.
+`MAX_PREMIUM_USD` in the environment sets the maximum premium for a one-contract entry. The daemon’s `--interval` flag sets the polling interval (60 seconds by default). Worker-managed stops require the daemon to be running during the session.
 
 ## Run the project
 
@@ -50,6 +50,17 @@ python3 broker.py interactive
 `interactive` opens a read-only view of recent decisions and journaled orders. Enter refreshes orders. Type **q** followed by Enter to leave the monitor while the daemon continues. Use `interactive --snapshot` for a single display. A second terminal only needs access to the same state directory to watch activity.
 
 `config` shows effective settings, `once` runs one trade cycle while the daemon is stopped, and `status` reconciles orders with Alpaca. By default the SQLite journal lives in `state/` next to the script. Set `BROKER_STATE_DIR` to an absolute path to retain the same account journal when relocating the checkout. The worker serializes orders and recovers uncertain submissions using stable Alpaca client order IDs. The monitor retains the last 2,000 activity events. Order history persists separately.
+
+## Run during trading hours with cron
+
+On a host where cron uses `America/New_York`, add these two lines to the worker user's crontab with `crontab -e`. Replace the example checkout path with its absolute path.
+
+```cron
+30-59 9 * * 1-5 /path/to/wolfdesk-options-broker/cron/run-session
+* 10-15 * * 1-5 /path/to/wolfdesk-options-broker/cron/run-session
+```
+
+The launcher exports the checkout’s `.env`. Starting at 9:30 a.m. Eastern, cron checks each minute for a missing worker so it can recover after a restart. The worker starts only when Alpaca reports the market open. At the reported close (normally 4:00 p.m., earlier on shortened sessions), it finishes any cycle in progress and exits. Holidays are skipped. Use one supervisor per state directory. When switching an existing deployment to cron, stop its detached daemon or disable its always-on systemd service.
 
 ## Run under systemd
 

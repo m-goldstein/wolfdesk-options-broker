@@ -1,8 +1,13 @@
 import sqlite3
 import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest.mock import patch
 
 from decimal import Decimal as D
 from wolfdesk_broker.config import settings
+from wolfdesk_broker.daemon import daemon
+from wolfdesk_broker.journal import worker_lock
 from wolfdesk_broker.market import quotes, stamp
 from wolfdesk_broker.strategy import retest
 from wolfdesk_broker.trading import cycle
@@ -164,11 +169,45 @@ class BrokerTest(unittest.TestCase):
             self.assertIsNone(quotes(dict(q, **changes), now, 120))
 
 
+class MarketSessionDaemonTest(unittest.TestCase):
+    def test_closed_market_skips_start(self):
+        with TemporaryDirectory() as tmp, patch("wolfdesk_broker.daemon.API") as api, patch("wolfdesk_broker.daemon.serve") as serve:
+            api.return_value.paper.return_value = {"is_open": False}
+            daemon(Path(tmp), 60, foreground=True, market_session=True)
+            api.return_value.paper.assert_called_once_with("clock")
+            serve.assert_not_called()
+
+    def test_concurrent_cron_invocation_exits_successfully(self):
+        with TemporaryDirectory() as tmp, worker_lock(Path(tmp), "daemon.lock"), patch("wolfdesk_broker.daemon.API") as api:
+            with self.assertRaises(SystemExit) as result:
+                daemon(Path(tmp), 60, foreground=True, market_session=True)
+            self.assertEqual(result.exception.code, 0)
+            api.assert_not_called()
+
+    def test_stops_at_reported_close_even_after_provider_error(self):
+        for close_time in ("2026-06-01T16:00:00-04:00", "2026-11-27T13:00:00-05:00"):
+            close = stamp(close_time)
+            with (
+                self.subTest(close=close_time),
+                TemporaryDirectory() as tmp,
+                patch("wolfdesk_broker.daemon.API") as api,
+                patch("wolfdesk_broker.daemon.datetime") as wall_clock,
+                patch("wolfdesk_broker.daemon.signal.signal"),
+                patch("wolfdesk_broker.daemon.threading.Event") as event,
+                patch("wolfdesk_broker.daemon.trading_cycle", side_effect=TimeoutError) as cycle,
+            ):
+                api.return_value.paper.return_value = {"is_open": True, "next_close": close_time}
+                wall_clock.now.side_effect = [close - timedelta(seconds=10), close - timedelta(seconds=4), close]
+                event.return_value.is_set.return_value = False
+                daemon(Path(tmp), 60, foreground=True, market_session=True)
+                event.return_value.wait.assert_called_once_with(4)
+                cycle.assert_called_once()
+
+
 class ProjectCommandTest(unittest.TestCase):
     def test_checkout_config_and_read_only_watch(self):
         import json
         import os
-        from pathlib import Path
         import subprocess
         import sys
         import tempfile

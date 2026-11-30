@@ -30,32 +30,43 @@ def trading_cycle(state, api):
         return result
 
 
-def serve(state, api, interval):
+def serve(state, api, interval, session_close=None):
     stopped = threading.Event()
     for sig in (signal.SIGINT, signal.SIGTERM):
         signal.signal(sig, lambda *_: stopped.set())
     with closing(open_journal(state)) as db:
         record(db, {"daemon_started": os.getpid()})
         try:
-            while not stopped.is_set():
+            while not stopped.is_set() and (session_close is None or datetime.now(ET) < session_close):
                 delay = interval
                 try:
                     result = trading_cycle(state, api)
                     opening = result.get("market_closed") or result.get("next_open")
                     if opening:
+                        if session_close is not None:
+                            break
                         delay = max(1, (stamp(opening) - datetime.now(ET)).total_seconds())
                 except (OSError, ValueError, KeyError, sqlite3.Error, ArithmeticError):
                     # Errors are recorded by trading_cycle. Reconcile again before any retry.
                     pass
+                if session_close is not None:
+                    remaining = (session_close - datetime.now(ET)).total_seconds()
+                    delay = max(0, min(delay, remaining))
                 stopped.wait(delay)
         finally:
             record(db, {"daemon_stopped": os.getpid()})
 
 
-def daemon(state, interval, foreground):
-    api = API()
-    settings()
-    with worker_lock(state, "daemon.lock", nonblocking=True):
+def daemon(state, interval, foreground, market_session=False):
+    with worker_lock(state, "daemon.lock", nonblocking=True, quiet_if_busy=market_session):
+        api = API()
+        settings()
+        session_close = None
+        if market_session:
+            clock = api.paper("clock")
+            if not clock["is_open"]:
+                return
+            session_close = stamp(clock["next_close"])
         if not foreground:
             # The child inherits the locked open file description. The lock is released
             # by the kernel when the last owning process exits, including on a crash.
@@ -70,4 +81,4 @@ def daemon(state, interval, foreground):
                 os.dup2(null.fileno(), 0)
                 os.dup2(errors.fileno(), 1)
                 os.dup2(errors.fileno(), 2)
-        serve(state, api, interval)
+        serve(state, api, interval, session_close)

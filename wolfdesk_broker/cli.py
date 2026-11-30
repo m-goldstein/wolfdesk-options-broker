@@ -21,6 +21,7 @@ def main():
     sub = parser.add_subparsers(dest="command", required=True)
     run = sub.add_parser("daemon", help="start a single background trading worker")
     run.add_argument("--foreground", action="store_true", help="run under a service supervisor")
+    run.add_argument("--market-session", action="store_true", help="start only if the market is open and exit at this session's close")
     run.add_argument("--interval", type=int, default=60, metavar="SECONDS", help="wait after each open-market cycle (default 60)")
     view = sub.add_parser("interactive", aliases=["watch"], help="watch daemon decisions and orders, read-only")
     view.add_argument("--snapshot", action="store_true", help="display once and exit")
@@ -40,7 +41,7 @@ def main():
     if args.command == "daemon":
         if not 1 <= args.interval <= 3600:
             parser.error("--interval must be between 1 and 3600 seconds")
-        daemon(state, args.interval, args.foreground)
+        daemon(state, args.interval, args.foreground, market_session=args.market_session)
     elif args.command == "once":
         with worker_lock(state, "daemon.lock", nonblocking=True):
             print(json.dumps(trading_cycle(state, API())))
