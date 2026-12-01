@@ -8,14 +8,18 @@ from pathlib import Path
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_STRATEGY = """
 # Percent values are percentage points. Order limits refer to one Alpaca paper account.
+entry_strategy = "newsletter_bounces"
 take_profit_pct = 5.0
 stop_loss_pct = 10.0
-require_retest = true
-# Enable after the Signalbot gauntlet endpoint and data are available.
+require_retest = false
+# A confirmed daily thesis can substitute for an intraday retest at this conviction.
+allow_thesis_entry = false
+min_thesis_conviction = 25
+# The optional research strategy can require all four Signalbot gauntlet gates.
 require_gauntlet = false
 allow_reentry = true
-max_entries_per_session = 4
-reentry_cooldown_minutes = 5
+max_entries_per_session = 20
+reentry_cooldown_minutes = 1
 # Wolfdesk snapshot fields: twentyDayLow, fiftyTwoWeekLow, sma20, sma50
 support_field = "twentyDayLow"
 bar_minutes = 5
@@ -24,9 +28,9 @@ approach_distance_pct = 0.35
 signal_valid_seconds = 180
 entry_timeout_seconds = 120
 min_contract_score = 65
-min_volume = 10
-min_dte = 7
-max_dte = 45
+min_volume = 5
+min_dte = 1
+max_dte = 60
 max_entry_spread_pct = 5.0
 quote_max_age_seconds = 120
 flatten_before_close_minutes = 30
@@ -34,7 +38,7 @@ allow_watchlist = true
 take_profit_enabled = true
 stop_loss_enabled = true
 # "ask" favors entry execution, "bid" posts a resting limit.
-entry_limit_at = "bid"
+entry_limit_at = "ask"
 """
 
 
@@ -95,6 +99,7 @@ def settings():
               "max_entry_spread_pct": (0, 200), "max_entries_per_session": (1, 100),
               "reentry_cooldown_minutes": (0, 390), "signal_valid_seconds": (1, 900),
               "entry_timeout_seconds": (1, 3600), "min_contract_score": (0, 100),
+              "min_thesis_conviction": (1, 100),
               "min_volume": (0, 1000000), "min_dte": (0, 730), "max_dte": (0, 730),
               "quote_max_age_seconds": (1, 900), "flatten_before_close_minutes": (1, 180)}
     for key, (lo, hi) in ranges.items():
@@ -112,7 +117,9 @@ def settings():
         raise ValueError("Invalid Wolfdesk support field")
     if cfg["entry_limit_at"] not in ("bid", "ask"):
         raise ValueError("entry_limit_at must be bid or ask")
-    for key in ("allow_reentry", "require_retest", "require_gauntlet", "allow_watchlist", "take_profit_enabled", "stop_loss_enabled"):
+    if cfg["entry_strategy"] not in ("newsletter_bounces", "research"):
+        raise ValueError("Invalid entry_strategy")
+    for key in ("allow_reentry", "require_retest", "allow_thesis_entry", "require_gauntlet", "allow_watchlist", "take_profit_enabled", "stop_loss_enabled"):
         if type(cfg[key]) is not bool:
             raise ValueError(f"Invalid {key}")
     return cfg

@@ -1,6 +1,6 @@
 """Trading sessions and option quote validation."""
 from datetime import date, datetime, time, timedelta
-from decimal import Decimal as D
+from decimal import Decimal as D, InvalidOperation
 from urllib.parse import urlencode
 from zoneinfo import ZoneInfo
 
@@ -26,8 +26,12 @@ def session_context(api, clock):
 def quotes(q, reference, max_age, spread_pct=20):
     if not q:
         return None
-    age = (reference - stamp(q["t"])).total_seconds()
-    bid, ask = D(str(q["bp"])), D(str(q["ap"]))
-    if -2 <= age <= max_age and 0 < bid <= ask and (ask-bid) / ((ask+bid)/2) <= D(spread_pct) / 100:
+    try:
+        age = (reference - stamp(q["t"])).total_seconds()
+        bid, ask = D(str(q["bp"])), D(str(q["ap"]))
+    except (KeyError, ValueError, TypeError, AttributeError, InvalidOperation):
+        return None
+    if (bid.is_finite() and ask.is_finite() and -2 <= age <= max_age and 0 < bid <= ask
+            and (ask-bid) / ((ask+bid)/2) <= D(spread_pct) / 100):
         return bid, ask
     return None

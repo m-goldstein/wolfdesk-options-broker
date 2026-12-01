@@ -1,12 +1,16 @@
 # Percent values are percentage points. Order limits refer to one Alpaca paper account.
+entry_strategy = "newsletter_bounces"
 take_profit_pct = 5.0
 stop_loss_pct = 10.0
-require_retest = true
-# Enable after the Signalbot gauntlet endpoint and data are available.
+require_retest = false
+# A confirmed daily thesis can substitute for an intraday retest at this conviction.
+allow_thesis_entry = false
+min_thesis_conviction = 25
+# The optional research strategy can require all four Signalbot gauntlet gates.
 require_gauntlet = false
 allow_reentry = true
-max_entries_per_session = 4
-reentry_cooldown_minutes = 5
+max_entries_per_session = 20
+reentry_cooldown_minutes = 1
 # Wolfdesk snapshot fields: twentyDayLow, fiftyTwoWeekLow, sma20, sma50
 support_field = "twentyDayLow"
 bar_minutes = 5
@@ -15,9 +19,9 @@ approach_distance_pct = 0.35
 signal_valid_seconds = 180
 entry_timeout_seconds = 120
 min_contract_score = 65
-min_volume = 10
-min_dte = 7
-max_dte = 45
+min_volume = 5
+min_dte = 1
+max_dte = 60
 max_entry_spread_pct = 5.0
 quote_max_age_seconds = 120
 flatten_before_close_minutes = 30
@@ -25,4 +29,4 @@ allow_watchlist = true
 take_profit_enabled = true
 stop_loss_enabled = true
 # "ask" favors entry execution, "bid" posts a resting limit.
-entry_limit_at = "bid"
+entry_limit_at = "ask"

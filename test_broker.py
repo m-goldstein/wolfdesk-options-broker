@@ -86,6 +86,11 @@ class BrokerTest(unittest.TestCase):
         self.db.row_factory = sqlite3.Row
         self.addCleanup(self.db.close)
         self.api = Paper()
+        self.cfg = dict(settings(), entry_strategy="research", require_retest=True, allow_thesis_entry=True,
+                        entry_limit_at="bid", reentry_cooldown_minutes=5, max_entries_per_session=4)
+        defaults = patch("wolfdesk_broker.trading.settings", return_value=self.cfg)
+        defaults.start()
+        self.addCleanup(defaults.stop)
 
     def test_ambiguous_submit_recovers_through_exit(self):
         real = self.api.paper
@@ -111,6 +116,100 @@ class BrokerTest(unittest.TestCase):
                 "asOf": self.api.now.isoformat(), "exitAt": "2026-11-30T20:30:00.000Z",
                 "gates": [{"step": step, "status": "pass"} for step in ("thesis", "positioning", "surface", "events")]}
 
+    def thesis_market(self, *, row_score=30, snapshot_score=25, snapshot_bias="call", report=None, fresh_bars=False):
+        paths = []
+        def research(path):
+            paths.append(path)
+            if path.startswith("analyze/gauntlet/"):
+                if isinstance(report, Exception):
+                    raise report
+                scoped = dict(self.gauntlet_report(), scope="thesis", verdict="step_only",
+                              gates=[{"step": "thesis", "status": "pass", "reason": "Daily trend confirmed"}])
+                return {"gauntlet": scoped if report is None else report}
+            response = Paper.research(self.api, path)
+            if path.startswith("data/screener?"):
+                response["rows"][0]["directionalConvictionScore"] = row_score
+            elif path.startswith("data/symbol/"):
+                response["packet"]["snapshot"].update(directionalConvictionScore=snapshot_score, optionsDirectionalBias=snapshot_bias)
+            elif not fresh_bars:
+                for bar in response["bars"]:
+                    bar["timestamp"] = (stamp(bar["timestamp"]) - timedelta(minutes=15)).isoformat()
+            return response
+        self.api.research = research
+        return paths
+
+    def test_daily_thesis_enters_without_bars_and_cannot_replay_after_timeout(self):
+        paths = self.thesis_market()
+        entry = cycle(self.db, self.api)
+        self.assertEqual(entry["side"], "buy")
+        self.assertIn("sort=directionalConvictionScore", paths[0])
+        self.assertFalse(any(path.startswith("data/bars/") for path in paths))
+        query = parse_qs(urlsplit(paths[-1]).query)
+        self.assertEqual(query, {"step": ["thesis"], "direction": ["bullish"], "setup": ["trend"],
+                                 "exitAt": ["2026-11-30T15:30:00-05:00"]})
+        reason = json.loads(self.db.execute("SELECT reason FROM orders").fetchone()[0])
+        self.assertIsNone(reason["retest"])
+        self.assertEqual(reason["thesis"]["conviction_score"], 25)
+        self.assertEqual(reason["thesis"]["gate"]["reason"], "Daily trend confirmed")
+        order = self.api.orders[entry["client_order_id"]]
+        cycle(self.db, self.api)
+        self.assertEqual(order["status"], "accepted")
+        self.api.now += timedelta(minutes=3)
+        cycle(self.db, self.api)
+        self.assertEqual(order["status"], "canceled")
+        self.assertIn("no_eligible_contract", cycle(self.db, self.api))
+        self.assertEqual(sum(p.startswith("analyze/gauntlet/") for p in paths), 1)
+        self.assertIn("entry_complete", cycle(self.db, self.api, dict(self.cfg, max_entries_per_session=1)))
+        self.thesis_market(fresh_bars=True)
+        self.assertEqual(cycle(self.db, self.api)["side"], "buy")
+        reasons = [json.loads(r[0]) for r in self.db.execute("SELECT reason FROM orders ORDER BY rowid")]
+        self.assertIsNotNone(reasons[1]["retest"])
+        self.assertNotIn("thesis", reasons[1])
+
+    def test_daily_thesis_requires_conviction_agreement_and_a_fresh_passing_step(self):
+        full = self.gauntlet_report()
+        scoped = dict(full, scope="thesis", verdict="step_only", gates=[full["gates"][0]])
+        cases = [
+            {"row_score": 24.9}, {"snapshot_score": 24.9}, {"row_score": None}, {"snapshot_score": "90"},
+            {"snapshot_score": True}, {"row_score": float("nan")}, {"snapshot_bias": "put"},
+            {"report": full}, {"report": dict(scoped, direction="bearish")},
+            {"report": dict(scoped, asOf=(self.api.now - timedelta(seconds=181)).isoformat())},
+            {"report": dict(scoped, asOf=(self.api.now + timedelta(seconds=3)).isoformat())},
+            {"report": dict(scoped, gates=[{"step": "thesis", "status": "reject"}])},
+            {"report": dict(scoped, gates=[{"step": "thesis", "status": "incomplete"}])},
+            {"report": TimeoutError()},
+        ]
+        for case in cases:
+            with self.subTest(case=case):
+                self.thesis_market(**case)
+                self.assertIn("no_eligible_contract", cycle(self.db, self.api))
+        paths = self.thesis_market()
+        self.assertIn("no_eligible_contract", cycle(self.db, self.api, dict(self.cfg, allow_thesis_entry=False)))
+        self.assertFalse(any(p.startswith("analyze/gauntlet/") for p in paths))
+        self.thesis_market(fresh_bars=True, report=TimeoutError())
+        self.assertEqual(cycle(self.db, self.api)["side"], "buy")
+
+    def test_daily_thesis_preserves_full_gauntlet_and_quote_requirements(self):
+        cfg = dict(self.cfg, require_gauntlet=True)
+        self.thesis_market()
+        self.assertIn("no_eligible_contract", cycle(self.db, self.api, cfg))
+        paths = self.thesis_market(report=self.gauntlet_report())
+        with patch.object(self.api, "quote", return_value=dict(bp=2, ap=3, t=self.api.now.isoformat())):
+            self.assertIn("no_eligible_contract", cycle(self.db, self.api, cfg))
+        with patch.object(self.api, "quote", return_value=dict(bp=2, ap=2.01, t=(self.api.now-timedelta(minutes=5)).isoformat())):
+            self.assertIn("no_eligible_contract", cycle(self.db, self.api, cfg))
+        self.api.bid = 9
+        self.assertIn("no_eligible_contract", cycle(self.db, self.api, cfg))
+        self.api.bid = 5
+        paths.clear()
+        self.assertEqual(cycle(self.db, self.api, cfg)["side"], "buy")
+        reports = [p for p in paths if p.startswith("analyze/gauntlet/")]
+        self.assertEqual(len(reports), 1)
+        self.assertNotIn("step", parse_qs(urlsplit(reports[0]).query))
+        reason = json.loads(self.db.execute("SELECT reason FROM orders").fetchone()[0])
+        self.assertEqual(reason["gauntlet"], self.gauntlet_report())
+        self.assertEqual(reason["thesis"]["gate"], reason["gauntlet"]["gates"][0])
+
     def test_gauntlet_pass_uses_session_exit_and_retains_all_entry_checks(self):
         research = self.api.research
         queries = []
@@ -120,7 +219,7 @@ class BrokerTest(unittest.TestCase):
                 return {"gauntlet": self.gauntlet_report()}
             return research(path)
         self.api.research = respond
-        cfg = dict(settings(), require_gauntlet=True)
+        cfg = dict(self.cfg, require_gauntlet=True)
         self.api.bid = 9
         self.assertIn("no_eligible_contract", cycle(self.db, self.api, cfg))
         self.api.bid = 5
@@ -144,7 +243,7 @@ class BrokerTest(unittest.TestCase):
         for packet in cases:
             with self.subTest(packet=packet):
                 self.api.research = lambda path: {"gauntlet": packet} if path.startswith("analyze/gauntlet/") else research(path)
-                self.assertIn("no_eligible_contract", cycle(self.db, self.api, dict(settings(), require_gauntlet=True)))
+                self.assertIn("no_eligible_contract", cycle(self.db, self.api, dict(self.cfg, require_gauntlet=True)))
                 self.assertFalse(self.api.orders)
 
     def test_gauntlet_outage_blocks_entries_and_does_not_block_position_exits(self):
@@ -155,12 +254,12 @@ class BrokerTest(unittest.TestCase):
             return research(path)
         self.api.research = offline
         with self.assertRaises(TimeoutError):
-            cycle(self.db, self.api, dict(settings(), require_gauntlet=True))
+            cycle(self.db, self.api, dict(self.cfg, require_gauntlet=True))
         self.assertFalse(self.api.orders)
-        self.assertEqual(cycle(self.db, self.api, dict(settings(), require_gauntlet=False))["side"], "buy")
+        self.assertEqual(cycle(self.db, self.api, dict(self.cfg, require_gauntlet=False))["side"], "buy")
         self.api.fill("buy", "5.00")
         self.api.bid = 4.00
-        self.assertEqual(cycle(self.db, self.api, dict(settings(), require_gauntlet=True))["side"], "sell")
+        self.assertEqual(cycle(self.db, self.api, dict(self.cfg, require_gauntlet=True))["side"], "sell")
 
     def test_external_position_skipped(self):
         self.api.positions = [dict(symbol=self.api.symbol, qty="1")]
@@ -172,7 +271,7 @@ class BrokerTest(unittest.TestCase):
         self.assertIn("no_eligible_contract", cycle(self.db, self.api))
 
     def test_stop_boundary_and_config(self):
-        cfg = dict(settings(), stop_loss_pct=7)
+        cfg = dict(self.cfg, stop_loss_pct=7)
         cycle(self.db, self.api, cfg)
         self.api.fill("buy", "5.00")
         self.api.bid = 4.66
@@ -190,11 +289,11 @@ class BrokerTest(unittest.TestCase):
         self.api.bid = 5.25
         self.assertEqual(cycle(self.db, self.api)["side"], "sell")
         self.api.fill("sell", "5.25")
-        self.assertIn("entry_complete", cycle(self.db, self.api, dict(settings(), allow_reentry=False)))
+        self.assertIn("entry_complete", cycle(self.db, self.api, dict(self.cfg, allow_reentry=False)))
         self.api.now += timedelta(minutes=5)
         self.assertIn("no_eligible_contract", cycle(self.db, self.api))
         self.api.now += timedelta(minutes=10)
-        self.assertIn("entry_complete", cycle(self.db, self.api, dict(settings(), max_entries_per_session=1)))
+        self.assertIn("entry_complete", cycle(self.db, self.api, dict(self.cfg, max_entries_per_session=1)))
         another = cycle(self.db, self.api)
         self.assertNotEqual(entry["client_order_id"], another["client_order_id"])
         self.assertEqual(another["side"], "buy")
@@ -208,7 +307,7 @@ class BrokerTest(unittest.TestCase):
 
     def test_former_support_and_closed_bars(self):
         now = self.api.now
-        cfg = settings()
+        cfg = self.cfg
         bars = [dict(timestamp=(now-timedelta(minutes=10)).isoformat(),close=98),
                 dict(timestamp=(now-timedelta(minutes=5)).isoformat(), high=100, low=98, close=99),
                 dict(timestamp=now.isoformat(), high=110, low=80, close=110)]

@@ -17,13 +17,13 @@ from .orders import TERMINAL, sync
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Wolfdesk support-retest trader for Alpaca Paper (Python 3.11+, Linux).")
+    parser = argparse.ArgumentParser(description="Wolfdesk newsletter and bounce trader for Alpaca Paper (Python 3.11+, Linux).")
     sub = parser.add_subparsers(dest="command", required=True)
     run = sub.add_parser("daemon", help="start a single background trading worker")
     run.add_argument("--foreground", action="store_true", help="run under a service supervisor")
     run.add_argument("--market-session", action=argparse.BooleanOptionalAction, default=True,
                      help="start only during the current market session and exit at its close (default)")
-    run.add_argument("--interval", type=int, default=60, metavar="SECONDS", help="wait after each open-market cycle (default 60)")
+    run.add_argument("--interval", type=int, default=15, metavar="SECONDS", help="wait after each open-market cycle (default 15)")
     view = sub.add_parser("interactive", aliases=["watch"], help="watch daemon decisions and orders, read-only")
     view.add_argument("--snapshot", action="store_true", help="display once and exit")
     sub.add_parser("once", help="run one trading cycle while the daemon is stopped")
